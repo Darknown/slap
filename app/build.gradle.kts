@@ -20,9 +20,24 @@ android {
     buildConfigField("String", "CONTENT_PROVIDER_AUTHORITY", "\"$contentProviderAuthority\"")
   }
 
+  signingConfigs {
+    create("release") {
+      val storePath = System.getenv("SLAP_KEYSTORE_PATH")
+      if (!storePath.isNullOrBlank() && file(storePath).exists()) {
+        storeFile = file(storePath)
+        storePassword = System.getenv("SLAP_KEYSTORE_PASSWORD")
+        keyAlias = System.getenv("SLAP_KEY_ALIAS")
+        keyPassword = System.getenv("SLAP_KEY_PASSWORD")
+      } else {
+        initWith(getByName("debug"))
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = false
+      signingConfig = signingConfigs.getByName("release")
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro"

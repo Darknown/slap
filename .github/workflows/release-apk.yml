@@ -1,0 +1,96 @@
+name: Build & Release SLAP APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release keystore (if configured)
+        if: ${{ secrets.SLAP_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.SLAP_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/slap-release.jks"
+          echo "SLAP_KEYSTORE_PATH=${RUNNER_TEMP}/slap-release.jks" >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Release and Debug APKs
+        env:
+          SLAP_KEYSTORE_PASSWORD: ${{ secrets.SLAP_KEYSTORE_PASSWORD }}
+          SLAP_KEY_ALIAS: ${{ secrets.SLAP_KEY_ALIAS }}
+          SLAP_KEY_PASSWORD: ${{ secrets.SLAP_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease assembleDebug --stacktrace
+
+      - name: Stage APK filenames
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/SLAP-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/SLAP-debug.apk
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: slap-apks-${{ github.run_number }}
+          path: dist/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="SLAP ${TAG}"
+            FLAGS="--latest"
+          else
+            TAG="latest-main"
+            TITLE="SLAP Latest Build (#${GITHUB_RUN_NUMBER})"
+            FLAGS="--prerelease"
+          fi
+
+          NOTES="Automated Android APK build for commit \`${GITHUB_SHA::7}\`.
+
+          - **SLAP-release.apk** — Optimized release build (directly installable)
+          - **SLAP-debug.apk** — Debug build with Compose tooling metadata"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/SLAP-release.apk dist/SLAP-debug.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/SLAP-release.apk dist/SLAP-debug.apk \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA" \
+              $FLAGS
+          fi
