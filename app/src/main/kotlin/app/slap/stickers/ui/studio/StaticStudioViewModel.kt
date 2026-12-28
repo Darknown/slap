@@ -94,7 +94,12 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     init {
         viewModelScope.launch {
             audioPlayer.state.collect { playback ->
-                _uiState.update { it.copy(audioPlayback = playback) }
+                _uiState.update { state ->
+                    state.copy(
+                        audioPlayback = playback,
+                        statusMessage = playback.errorMessage ?: state.statusMessage
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -125,27 +130,31 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             val existing = pack?.stickers?.firstOrNull { it.id == stickerId }
             if (existing != null) {
                 viewModelScope.launch(Dispatchers.IO) {
-                    val imgFile = repository.assetFile(packId, existing.imageFileName)
-                    val decoded = if (imgFile.exists()) BitmapFactory.decodeFile(imgFile.absolutePath) else null
-                    val soundFile = existing.soundFileName?.let { repository.assetFile(packId, it) }?.takeIf { it.exists() }
-                    val peaks = if (soundFile != null) {
-                        MediaEncoder.extractWaveformPeaks(getApplication(), soundFile)
-                    } else emptyList()
-                    val soundDur = existing.soundDurationMs.takeIf { it > 0L } ?: 3_000L
+                    try {
+                        val imgFile = repository.assetFile(packId, existing.imageFileName)
+                        val decoded = if (imgFile.exists()) BitmapFactory.decodeFile(imgFile.absolutePath) else null
+                        val soundFile = existing.soundFileName?.let { repository.assetFile(packId, it) }?.takeIf { it.exists() }
+                        val peaks = if (soundFile != null) {
+                            MediaEncoder.extractWaveformPeaks(getApplication(), soundFile)
+                        } else emptyList()
+                        val soundDur = existing.soundDurationMs.takeIf { it > 0L } ?: 3_000L
 
-                    _uiState.update {
-                        it.copy(
-                            sourceBitmap = decoded,
-                            outlineWidthPx = 0f,
-                            audioSourceFile = soundFile,
-                            audioLabel = if (soundFile != null) "Attached Opus" else null,
-                            audioDurationMs = if (soundFile != null) soundDur else 0L,
-                            audioTrimStartMs = 0L,
-                            audioTrimEndMs = if (soundFile != null) soundDur else 0L,
-                            audioPeaks = peaks
-                        )
+                        _uiState.update {
+                            it.copy(
+                                sourceBitmap = decoded,
+                                outlineWidthPx = 0f,
+                                audioSourceFile = soundFile,
+                                audioLabel = if (soundFile != null) "Attached Opus" else null,
+                                audioDurationMs = if (soundFile != null) soundDur else 0L,
+                                audioTrimStartMs = 0L,
+                                audioTrimEndMs = if (soundFile != null) soundDur else 0L,
+                                audioPeaks = peaks
+                            )
+                        }
+                        schedulePreviewRender()
+                    } catch (t: Throwable) {
+                        _uiState.update { it.copy(statusMessage = "Could not open sticker: ${t.localizedMessage}") }
                     }
-                    schedulePreviewRender()
                 }
             }
         }
@@ -172,8 +181,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                     )
                 }
                 schedulePreviewRender()
-            } catch (e: Exception) {
-                _uiState.update { it.copy(statusMessage = "Could not load photo: ${e.localizedMessage}") }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(statusMessage = "Could not load photo: ${t.localizedMessage ?: t.javaClass.simpleName}") }
             }
         }
     }
@@ -420,23 +429,29 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                         statusMessage = null
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(statusMessage = "Failed to import audio: ${e.localizedMessage}") }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Failed to import audio: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                }
             }
         }
     }
 
     fun startVoiceRecording() {
         audioPlayer.stop()
-        val started = audioRecorder.startRecording(
-            maxDurationMs = WhatsAppConstraints.MAX_SOUND_DURATION_MS
-        ) { clip ->
-            if (clip != null) {
-                applyRecordedClip(clip.file, clip.durationMs, clip.waveformPeaks)
+        when (
+            val result = audioRecorder.startRecording(
+                maxDurationMs = WhatsAppConstraints.MAX_SOUND_DURATION_MS
+            ) { clip ->
+                if (clip != null) {
+                    applyRecordedClip(clip.file, clip.durationMs, clip.waveformPeaks)
+                }
             }
-        }
-        if (!started) {
-            _uiState.update { it.copy(statusMessage = "Microphone unavailable. Check permission.") }
+        ) {
+            app.slap.stickers.media.StartRecordingResult.Started -> Unit
+            is app.slap.stickers.media.StartRecordingResult.Failed -> {
+                _uiState.update { it.copy(statusMessage = result.reason) }
+            }
         }
     }
 
@@ -446,13 +461,14 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun applyRecordedClip(file: File, durationMs: Long, peaks: List<Float>) {
+        val safeDur = durationMs.coerceIn(250L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
         _uiState.update {
             it.copy(
                 audioSourceFile = file,
                 audioLabel = "Voice Recording",
-                audioDurationMs = durationMs,
+                audioDurationMs = safeDur,
                 audioTrimStartMs = 0L,
-                audioTrimEndMs = durationMs.coerceAtMost(WhatsAppConstraints.MAX_SOUND_DURATION_MS),
+                audioTrimEndMs = safeDur,
                 audioPeaks = peaks,
                 statusMessage = null
             )
@@ -460,10 +476,13 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun updateAudioTrim(startMs: Long, endMs: Long) {
+        val maxDur = _uiState.value.audioDurationMs.coerceAtLeast(100L)
+        val safeStart = startMs.coerceIn(0L, maxDur)
+        val safeEnd = endMs.coerceIn(safeStart, maxDur)
         _uiState.update {
             it.copy(
-                audioTrimStartMs = startMs,
-                audioTrimEndMs = endMs
+                audioTrimStartMs = safeStart,
+                audioTrimEndMs = safeEnd
             )
         }
     }
@@ -493,6 +512,10 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    fun showMessage(message: String) {
+        _uiState.update { it.copy(statusMessage = message) }
+    }
+
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
     }
@@ -500,21 +523,25 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     private fun schedulePreviewRender() {
         renderJob?.cancel()
         renderJob = viewModelScope.launch {
-            val s = _uiState.value
-            val source = s.sourceBitmap ?: return@launch
-            val allStrokes = if (s.activeStroke != null) s.brushStrokes + s.activeStroke else s.brushStrokes
-            val bitmap = withContext(Dispatchers.Default) {
-                StickerCanvasRenderer.renderStaticSticker(
-                    source = source,
-                    cutoutMask = if (s.isCutoutEnabled) s.cutoutMask else null,
-                    brushStrokes = allStrokes,
-                    outlineWidthPx = s.outlineWidthPx,
-                    outlineColorArgb = s.outlineColorArgb,
-                    textOverlays = s.textOverlays,
-                    outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX
-                )
+            try {
+                val s = _uiState.value
+                val source = s.sourceBitmap ?: return@launch
+                val allStrokes = if (s.activeStroke != null) s.brushStrokes + s.activeStroke else s.brushStrokes
+                val bitmap = withContext(Dispatchers.Default) {
+                    StickerCanvasRenderer.renderStaticSticker(
+                        source = source,
+                        cutoutMask = if (s.isCutoutEnabled) s.cutoutMask else null,
+                        brushStrokes = allStrokes,
+                        outlineWidthPx = s.outlineWidthPx,
+                        outlineColorArgb = s.outlineColorArgb,
+                        textOverlays = s.textOverlays,
+                        outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX
+                    )
+                }
+                _uiState.update { it.copy(renderedPreview = bitmap) }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(statusMessage = "Preview render failed: ${t.localizedMessage}") }
             }
-            _uiState.update { it.copy(renderedPreview = bitmap) }
         }
     }
 
@@ -575,11 +602,11 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
 
                 _uiState.update { it.copy(isSaving = false) }
                 onSaved()
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         isSaving = false,
-                        statusMessage = e.localizedMessage ?: "Failed to save sticker."
+                        statusMessage = t.localizedMessage ?: "Failed to save sticker (${t.javaClass.simpleName})."
                     )
                 }
             }

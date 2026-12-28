@@ -157,9 +157,10 @@ fun AnimatedStudioScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            viewModel.startVoiceRecording()
-        }
+        viewModel.showMessage(
+            if (granted) "Microphone ready — press and hold to record."
+            else "Microphone permission denied."
+        )
     }
 
     Scaffold(
@@ -517,31 +518,56 @@ private fun SyncedVideoPreview(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val player = remember(file.absolutePath, startMs, endMs) {
-        ExoPlayer.Builder(context).build().apply {
-            val mediaItem = MediaItem.Builder()
-                .setUri(Uri.fromFile(file))
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(startMs.coerceAtLeast(0L))
-                        .setEndPositionMs(endMs.coerceAtLeast(startMs + 300L))
-                        .build()
-                )
-                .build()
-            setMediaItem(mediaItem)
-            repeatMode = Player.REPEAT_MODE_ALL
-            volume = if (muteOriginalAudio) 0f else 1f
-            prepare()
-            playWhenReady = true
+    val safeStart = startMs.coerceAtLeast(0L)
+    val safeEnd = endMs.coerceAtLeast(safeStart + 100L)
+
+    val player = remember(file.absolutePath, safeStart, safeEnd) {
+        try {
+            ExoPlayer.Builder(context).build().apply {
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(file))
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(safeStart)
+                            .setEndPositionMs(safeEnd)
+                            .build()
+                    )
+                    .build()
+                setMediaItem(mediaItem)
+                repeatMode = Player.REPEAT_MODE_ALL
+                volume = if (muteOriginalAudio) 0f else 1f
+                prepare()
+                playWhenReady = true
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
+    if (player == null) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = modifier.background(SlapColors.Void)
+        ) {
+            Text("Video preview unavailable", style = SlapTypography.bodyMedium, color = SlapColors.InkMuted)
+        }
+        return
+    }
+
     LaunchedEffect(muteOriginalAudio) {
-        player.volume = if (muteOriginalAudio) 0f else 1f
+        try {
+            player.volume = if (muteOriginalAudio) 0f else 1f
+        } catch (_: Throwable) {
+        }
     }
 
     DisposableEffect(player) {
-        onDispose { player.release() }
+        onDispose {
+            try {
+                player.release()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     AndroidView(
@@ -579,10 +605,15 @@ private fun AnimatedTrimPanel(
     onFirstFrameChanged: (Long) -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
-    val safeDuration = state.sourceDurationMs.coerceAtLeast(500L)
-    val startFrac = (state.trimStartMs.toFloat() / safeDuration).coerceIn(0f, 1f)
-    val endFrac = (state.trimEndMs.toFloat() / safeDuration).coerceIn(startFrac, 1f)
-    val firstFrac = (state.firstFrameMs.toFloat() / safeDuration).coerceIn(startFrac, endFrac)
+    val safeDuration = state.sourceDurationMs.coerceAtLeast(100L)
+    val minSpan = min(300L, safeDuration)
+    val clampedStart = state.trimStartMs.coerceIn(0L, (safeDuration - minSpan).coerceAtLeast(0L))
+    val clampedEnd = state.trimEndMs.coerceIn(min(safeDuration, clampedStart + minSpan), safeDuration)
+    val clampedFirst = state.firstFrameMs.coerceIn(clampedStart, clampedEnd)
+
+    val startFrac = (clampedStart.toFloat() / safeDuration).coerceIn(0f, 1f)
+    val endFrac = (clampedEnd.toFloat() / safeDuration).coerceIn(startFrac, 1f)
+    val firstFrac = (clampedFirst.toFloat() / safeDuration).coerceIn(startFrac, endFrac)
 
     // 1 = left trim handle, 2 = right trim handle, 3 = first-frame pin
     var draggingTarget by remember { mutableIntStateOf(0) }
@@ -594,12 +625,12 @@ private fun AnimatedTrimPanel(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "${formatMs(state.trimStartMs)} – ${formatMs(state.trimEndMs)}",
+                text = "${formatMs(clampedStart)} – ${formatMs(clampedEnd)}",
                 style = SlapTabularStyle,
                 color = SlapColors.InkPrimary
             )
             Text(
-                text = "${formatMs(state.trimmedDurationMs)} / 10.0s max",
+                text = "${formatMs((clampedEnd - clampedStart).coerceAtLeast(0L))} / 10.0s max",
                 style = SlapTabularStyle,
                 color = SlapColors.AcidLime
             )
@@ -614,7 +645,6 @@ private fun AnimatedTrimPanel(
                 .background(SlapColors.Deck)
                 .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
         ) {
-            // Filmstrip thumbnails behind trimmer
             if (state.filmstripFrames.isNotEmpty()) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     state.filmstripFrames.forEach { frame ->
@@ -630,11 +660,10 @@ private fun AnimatedTrimPanel(
                 }
             }
 
-            // Interactive Trim + First Frame Overlay Canvas
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(safeDuration, state.trimStartMs, state.trimEndMs, state.firstFrameMs) {
+                    .pointerInput(safeDuration, clampedStart, clampedEnd, clampedFirst) {
                         detectHorizontalDragGestures(
                             onDragStart = { offset ->
                                 val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -655,22 +684,21 @@ private fun AnimatedTrimPanel(
                                 val deltaMs = ((dragAmount / size.width.coerceAtLeast(1)) * safeDuration).toLong()
                                 when (draggingTarget) {
                                     1 -> {
-                                        val newStart = (state.trimStartMs + deltaMs).coerceIn(
-                                            0L,
-                                            (state.trimEndMs - 300L).coerceAtLeast(0L)
-                                        )
-                                        val clampedEnd = min(state.trimEndMs, newStart + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS)
-                                        onTrimChanged(newStart, max(newStart + 300L, clampedEnd))
+                                        val maxStart = (clampedEnd - minSpan).coerceAtLeast(0L)
+                                        val newStart = (clampedStart + deltaMs).coerceIn(0L, maxStart)
+                                        val minEnd = min(safeDuration, newStart + minSpan)
+                                        val maxEnd = min(safeDuration, newStart + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS).coerceAtLeast(minEnd)
+                                        val newEnd = clampedEnd.coerceIn(minEnd, maxEnd)
+                                        onTrimChanged(newStart, newEnd)
                                     }
                                     2 -> {
-                                        val newEnd = (state.trimEndMs + deltaMs).coerceIn(
-                                            (state.trimStartMs + 300L).coerceAtMost(safeDuration),
-                                            min(safeDuration, state.trimStartMs + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS)
-                                        )
-                                        onTrimChanged(state.trimStartMs, newEnd)
+                                        val minEnd = min(safeDuration, clampedStart + minSpan)
+                                        val maxEnd = min(safeDuration, clampedStart + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS).coerceAtLeast(minEnd)
+                                        val newEnd = (clampedEnd + deltaMs).coerceIn(minEnd, maxEnd)
+                                        onTrimChanged(clampedStart, newEnd)
                                     }
                                     3 -> {
-                                        onFirstFrameChanged((state.firstFrameMs + deltaMs).coerceIn(state.trimStartMs, state.trimEndMs))
+                                        onFirstFrameChanged((clampedFirst + deltaMs).coerceIn(clampedStart, clampedEnd))
                                     }
                                 }
                             }
@@ -681,7 +709,6 @@ private fun AnimatedTrimPanel(
                 val rightX = endFrac * size.width
                 val firstX = firstFrac * size.width
 
-                // Dim outside trimmed range
                 drawRect(
                     color = SlapColors.Void.copy(alpha = 0.72f),
                     topLeft = Offset.Zero,
@@ -693,7 +720,6 @@ private fun AnimatedTrimPanel(
                     size = Size((size.width - rightX).coerceAtLeast(0f), size.height)
                 )
 
-                // Active trim frame border
                 drawRoundRect(
                     color = SlapColors.AcidLime,
                     topLeft = Offset(leftX, 1.dp.toPx()),
@@ -702,7 +728,6 @@ private fun AnimatedTrimPanel(
                     style = Stroke(width = 2.dp.toPx())
                 )
 
-                // Left & Right tactile handles
                 val handleW = 10.dp.toPx()
                 drawRoundRect(
                     color = SlapColors.AcidLime,
@@ -717,7 +742,6 @@ private fun AnimatedTrimPanel(
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
 
-                // First Frame diamond marker (WhatsApp rests on Frame 1)
                 drawLine(
                     color = SlapColors.InkPrimary,
                     start = Offset(firstX, 0f),
@@ -736,7 +760,10 @@ private fun AnimatedTrimPanel(
             }
         }
 
-        // First Frame Fine Scrub Slider
+        // First Frame Fine Scrub Slider — range ALWAYS has endInclusive > start
+        val sliderStart = clampedStart.toFloat()
+        val sliderEnd = max(sliderStart + 100f, clampedEnd.toFloat())
+        val sliderValue = clampedFirst.toFloat().coerceIn(sliderStart, sliderEnd)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -755,9 +782,9 @@ private fun AnimatedTrimPanel(
                 modifier = Modifier.width(56.dp)
             )
             Slider(
-                value = state.firstFrameMs.toFloat().coerceIn(state.trimStartMs.toFloat(), max(state.trimStartMs.toFloat() + 1f, state.trimEndMs.toFloat())),
+                value = sliderValue,
                 onValueChange = { onFirstFrameChanged(it.toLong()) },
-                valueRange = state.trimStartMs.toFloat()..max(state.trimStartMs.toFloat() + 1f, state.trimEndMs.toFloat()),
+                valueRange = sliderStart..sliderEnd,
                 colors = SliderDefaults.colors(
                     thumbColor = SlapColors.InkPrimary,
                     activeTrackColor = SlapColors.InkPrimary,
@@ -766,7 +793,7 @@ private fun AnimatedTrimPanel(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = formatMs(state.firstFrameMs),
+                text = formatMs(clampedFirst),
                 style = SlapTabularStyle,
                 color = SlapColors.InkPrimary,
                 modifier = Modifier.width(42.dp)

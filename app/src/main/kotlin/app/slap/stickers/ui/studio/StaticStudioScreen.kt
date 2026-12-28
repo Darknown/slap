@@ -142,9 +142,10 @@ fun StaticStudioScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            viewModel.startVoiceRecording()
-        }
+        viewModel.showMessage(
+            if (granted) "Microphone ready — press and hold to record."
+            else "Microphone permission denied."
+        )
     }
 
     // Track active touch position for the magnifying loupe during manual brush edits

@@ -98,4 +98,26 @@ class WhatsAppConstraintsTest {
         assertTrue(WhatsAppConstraints.isValidSoundSize(256 * 1024L))
         assertFalse(WhatsAppConstraints.isValidSoundSize(256 * 1024L + 1))
     }
+
+    @Test
+    fun `smart-exception-java required by FFmpegKitConfig static initializer is present`() {
+        val clazz = Class.forName("com.arthenica.smartexception.java.Exceptions")
+        assertTrue(clazz.methods.any { it.name == "registerRootPackage" })
+    }
+
+    @Test
+    fun `short 2-second video animated webp command clamps cleanly`() {
+        val cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
+            inputPath = "/cache/short_2s.mp4",
+            outputPath = "/cache/short_2s.webp",
+            startSec = 0.0,
+            durationSec = 2.0,
+            firstFrameOffsetSec = 0.0,
+            tier = AnimatedEncodingTier(15, 75),
+            squareCrop = true,
+            cornerRadiusPx = 0
+        )
+        assertTrue(cmd.contains("duration=2.000"))
+        assertTrue(cmd.contains("-t 2.000"))
+    }
 }

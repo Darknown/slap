@@ -10,6 +10,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.Log
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -46,27 +47,46 @@ data class OpusEncodeResult(
 )
 
 object MediaEncoder {
+    private const val TAG = "MediaEncoder"
 
     fun workDir(context: Context): File = File(context.cacheDir, "slap_work").apply { mkdirs() }
 
+    /**
+     * Copies any content:// URI from Photo Picker or GetContent directly into context.cacheDir
+     * on Dispatchers.IO without calling takePersistableUriPermission().
+     */
     suspend fun copyUriToTempFile(
         context: Context,
         uri: Uri,
         prefix: String,
         fallbackExtension: String
     ): File = withContext(Dispatchers.IO) {
-        val ext = resolveExtension(context, uri, fallbackExtension)
-        val outFile = File(workDir(context), "${prefix}_${System.currentTimeMillis()}.$ext")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(outFile).use { output ->
-                input.copyTo(output)
+        try {
+            val ext = resolveExtension(context, uri, fallbackExtension)
+            val outFile = File(workDir(context), "${prefix}_${System.currentTimeMillis()}.$ext")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: throw IllegalStateException("Unable to open selected file stream.")
+
+            if (!outFile.exists() || outFile.length() == 0L) {
+                outFile.delete()
+                throw IllegalStateException("Selected file is empty or unreadable.")
             }
-        } ?: throw IllegalStateException("Unable to read selected media file.")
-        outFile
+            outFile
+        } catch (t: Throwable) {
+            Log.e(TAG, "copyUriToTempFile failed for $uri", t)
+            throw IllegalStateException(t.localizedMessage ?: "Failed to import selected file.", t)
+        }
     }
 
     private fun resolveExtension(context: Context, uri: Uri, fallback: String): String {
-        val mime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
+        val mime = try {
+            context.contentResolver.getType(uri)?.lowercase().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
         when {
             mime.contains("gif") -> return "gif"
             mime.contains("webp") -> return "webp"
@@ -79,14 +99,19 @@ object MediaEncoder {
             mime.contains("png") -> return "png"
             mime.contains("jpeg") || mime.contains("jpg") -> return "jpg"
         }
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val name = c.getString(0).orEmpty()
-                val dot = name.lastIndexOf('.')
-                if (dot in 1 until name.lastIndex) {
-                    return name.substring(dot + 1).lowercase().take(6)
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0).orEmpty()
+                    val dot = name.lastIndexOf('.')
+                    if (dot in 1 until name.lastIndex) {
+                        val parsed = name.substring(dot + 1).lowercase().filter { it.isLetterOrDigit() }.take(6)
+                        if (parsed.isNotEmpty()) return parsed
+                    }
                 }
             }
+        } catch (_: Throwable) {
+            // Fall back cleanly if provider doesn't support DISPLAY_NAME query
         }
         return fallback
     }
@@ -98,7 +123,7 @@ object MediaEncoder {
     suspend fun encodeStaticStickerWebp(
         source: Bitmap,
         outputFile: File
-    ): Long = withContext(Dispatchers.Default) {
+    ): Long = withContext(Dispatchers.IO) {
         val target = WhatsAppConstraints.STICKER_DIMENSION_PX
         val normalized = if (source.width == target && source.height == target && source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -124,19 +149,21 @@ object MediaEncoder {
 
         val qualities = intArrayOf(95, 88, 80, 72, 64, 54, 44, 34, 24, 15, 8)
         var bestBytes: ByteArray? = null
-        for (q in qualities) {
-            val bytes = ByteArrayOutputStream().use { baos ->
-                normalized.compress(format, q, baos)
-                baos.toByteArray()
+        try {
+            for (q in qualities) {
+                val bytes = ByteArrayOutputStream().use { baos ->
+                    normalized.compress(format, q, baos)
+                    baos.toByteArray()
+                }
+                bestBytes = bytes
+                if (WhatsAppConstraints.isValidStaticStickerSize(bytes.size.toLong())) {
+                    break
+                }
             }
-            bestBytes = bytes
-            if (WhatsAppConstraints.isValidStaticStickerSize(bytes.size.toLong())) {
-                break
+        } finally {
+            if (normalized !== source) {
+                normalized.recycle()
             }
-        }
-
-        if (normalized !== source) {
-            normalized.recycle()
         }
 
         val finalBytes = bestBytes ?: throw IllegalStateException("Failed to encode static WebP.")
@@ -166,7 +193,7 @@ object MediaEncoder {
         val durationMs = (endMs - startMs).coerceIn(250L, WhatsAppConstraints.MAX_ANIMATED_DURATION_MS)
         val firstOffsetMs = (firstFrameMs - startMs).coerceIn(0L, (durationMs - 100L).coerceAtLeast(0L))
 
-        val startSec = startMs / 1000.0
+        val startSec = startMs.coerceAtLeast(0L) / 1000.0
         val durationSec = durationMs / 1000.0
         val firstOffsetSec = firstOffsetMs / 1000.0
 
@@ -187,19 +214,24 @@ object MediaEncoder {
                 overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath
             )
 
-            val session = FFmpegKit.execute(cmd)
-            if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
-                val size = outputFile.length()
-                if (WhatsAppConstraints.isValidAnimatedStickerSize(size)) {
-                    return@withContext AnimatedEncodeResult(
-                        outputFile = outputFile,
-                        sizeBytes = size,
-                        tierUsed = tier
-                    )
+            try {
+                val session = FFmpegKit.execute(cmd)
+                if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
+                    val size = outputFile.length()
+                    if (WhatsAppConstraints.isValidAnimatedStickerSize(size)) {
+                        return@withContext AnimatedEncodeResult(
+                            outputFile = outputFile,
+                            sizeBytes = size,
+                            tierUsed = tier
+                        )
+                    }
+                    lastError = "Output ${size / 1024} KB exceeded 500 KB at ${tier.fps}fps/q${tier.quality}"
+                } else {
+                    lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg failed"
                 }
-                lastError = "Output ${size / 1024} KB exceeded 500 KB at ${tier.fps}fps/q${tier.quality}"
-            } else {
-                lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg failed"
+            } catch (t: Throwable) {
+                Log.e(TAG, "FFmpegKit.execute threw during animated WebP encode", t)
+                throw IllegalStateException("FFmpeg native encoder error: ${t.localizedMessage ?: t.javaClass.simpleName}", t)
             }
         }
         throw IllegalStateException("Could not fit animated sticker under 500 KB: $lastError")
@@ -229,21 +261,26 @@ object MediaEncoder {
                 durationSec = durationSec,
                 bitrateKbps = bitrate
             )
-            val session = FFmpegKit.execute(cmd)
-            if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
-                val size = outputFile.length()
-                if (WhatsAppConstraints.isValidSoundSize(size)) {
-                    val probedDuration = probeDurationMs(outputFile).takeIf { it > 0L } ?: clampedDurationMs
-                    return@withContext OpusEncodeResult(
-                        outputFile = outputFile,
-                        sizeBytes = size,
-                        durationMs = probedDuration.coerceAtMost(WhatsAppConstraints.MAX_SOUND_DURATION_MS),
-                        bitrateKbps = bitrate
-                    )
+            try {
+                val session = FFmpegKit.execute(cmd)
+                if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
+                    val size = outputFile.length()
+                    if (WhatsAppConstraints.isValidSoundSize(size)) {
+                        val probedDuration = probeDurationMs(outputFile).takeIf { it > 0L } ?: clampedDurationMs
+                        return@withContext OpusEncodeResult(
+                            outputFile = outputFile,
+                            sizeBytes = size,
+                            durationMs = probedDuration.coerceAtMost(WhatsAppConstraints.MAX_SOUND_DURATION_MS),
+                            bitrateKbps = bitrate
+                        )
+                    }
+                    lastError = "Opus file ${size / 1024} KB exceeded 256 KB at ${bitrate}k"
+                } else {
+                    lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg Opus encode failed"
                 }
-                lastError = "Opus file ${size / 1024} KB exceeded 256 KB at ${bitrate}k"
-            } else {
-                lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg Opus encode failed"
+            } catch (t: Throwable) {
+                Log.e(TAG, "FFmpegKit.execute threw during Opus encode", t)
+                throw IllegalStateException("FFmpeg native audio encoder error: ${t.localizedMessage ?: t.javaClass.simpleName}", t)
             }
         }
         throw IllegalStateException("Unable to encode valid WhatsApp Opus sound: $lastError")
@@ -256,58 +293,74 @@ object MediaEncoder {
         var height = 512
         var hasAudio = false
 
+        // First try Android MediaMetadataRetriever (fast, zero native risk)
+        val retriever = MediaMetadataRetriever()
         try {
-            val infoSession = FFprobeKit.getMediaInformation(file.absolutePath)
-            val mediaInfo = infoSession.mediaInformation
-            if (mediaInfo != null) {
-                mediaInfo.duration?.toDoubleOrNull()?.let { sec ->
-                    durationMs = (sec * 1000.0).toLong()
-                }
-                mediaInfo.streams?.forEach { stream ->
-                    when (stream.type) {
-                        "video" -> {
-                            stream.width?.toInt()?.takeIf { it > 0 }?.let { width = it }
-                            stream.height?.toInt()?.takeIf { it > 0 }?.let { height = it }
-                        }
-                        "audio" -> hasAudio = true
-                    }
-                }
+            retriever.setDataSource(file.absolutePath)
+            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: width
+            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: height
+            hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaMetadataRetriever probe fallback for ${file.name}", t)
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
             }
-        } catch (_: Exception) {
-            // Fall back to MediaMetadataRetriever below
         }
 
-        if (durationMs <= 0L) {
-            val retriever = MediaMetadataRetriever()
+        // Supplement with FFprobeKit (for GIFs, Opus, WebM, or streams MMR couldn't inspect)
+        if (durationMs <= 0L || isGif) {
             try {
-                retriever.setDataSource(file.absolutePath)
-                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3_000L
-                width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: width
-                height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: height
-                if (!hasAudio) {
-                    hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+                val infoSession = FFprobeKit.getMediaInformation(file.absolutePath)
+                val mediaInfo = infoSession.mediaInformation
+                if (mediaInfo != null) {
+                    mediaInfo.duration?.toDoubleOrNull()?.let { sec ->
+                        val probed = (sec * 1000.0).toLong()
+                        if (probed > 0L) durationMs = probed
+                    }
+                    mediaInfo.streams?.forEach { stream ->
+                        when (stream.type) {
+                            "video" -> {
+                                stream.width?.toInt()?.takeIf { it > 0 }?.let { width = it }
+                                stream.height?.toInt()?.takeIf { it > 0 }?.let { height = it }
+                            }
+                            "audio" -> hasAudio = true
+                        }
+                    }
                 }
-            } catch (_: Exception) {
-                durationMs = 3_000L
-            } finally {
-                retriever.release()
+            } catch (t: Throwable) {
+                Log.e(TAG, "FFprobeKit probe failed for ${file.name}", t)
             }
         }
 
         MediaProbeInfo(
-            durationMs = durationMs.coerceAtLeast(500L),
-            width = width,
-            height = height,
+            durationMs = durationMs.coerceAtLeast(300L),
+            width = width.coerceAtLeast(1),
+            height = height.coerceAtLeast(1),
             hasAudio = hasAudio && !isGif,
             isGif = isGif
         )
     }
 
     private fun probeDurationMs(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val mmrDur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (mmrDur > 0L) return mmrDur
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
         return try {
             val info = FFprobeKit.getMediaInformation(file.absolutePath).mediaInformation
             info?.duration?.toDoubleOrNull()?.let { (it * 1000.0).toLong() } ?: 0L
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             0L
         }
     }
@@ -321,7 +374,7 @@ object MediaEncoder {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(file.absolutePath)
-            val safeDuration = durationMs.coerceAtLeast(500L)
+            val safeDuration = durationMs.coerceAtLeast(300L)
             for (i in 0 until count) {
                 val fraction = if (count <= 1) 0f else i.toFloat() / (count - 1).toFloat()
                 val timeUs = (safeDuration * fraction * 1000f).toLong()
@@ -334,10 +387,13 @@ object MediaEncoder {
                     results.add(frame)
                 }
             }
-        } catch (_: Exception) {
-            // GIFs or unsupported containers may not support MediaMetadataRetriever; degrade gracefully.
+        } catch (t: Throwable) {
+            Log.w(TAG, "Filmstrip extraction skipped for ${file.name}", t)
         } finally {
-            retriever.release()
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
         }
         results
     }
@@ -346,21 +402,26 @@ object MediaEncoder {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(file.absolutePath)
+            val timeUs = timeMs.coerceAtLeast(0L) * 1000L
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, 512, 512)
+                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 512, 512)
             } else {
-                retriever.getFrameAtTime(timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
             }
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Single frame extraction failed at ${timeMs}ms", t)
             null
         } finally {
-            retriever.release()
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     /**
      * Decodes mono 2 kHz PCM via FFmpegKit to produce crisp, normalized waveform bars [0.08f..1f]
-     * for the compact waveform trimmer.
+     * for the compact waveform trimmer. Always degrades gracefully to a placeholder waveform on Throwable.
      */
     suspend fun extractWaveformPeaks(
         context: Context,
@@ -394,10 +455,14 @@ object MediaEncoder {
                 if (peaks[b] > globalMax) globalMax = peaks[b]
             }
             peaks.map { (it / globalMax).coerceIn(0.08f, 1f) }
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            Log.e(TAG, "Waveform extraction fallback for ${audioFile.name}", t)
             defaultWaveform(bucketCount)
         } finally {
-            pcmFile.delete()
+            try {
+                pcmFile.delete()
+            } catch (_: Throwable) {
+            }
         }
     }
 

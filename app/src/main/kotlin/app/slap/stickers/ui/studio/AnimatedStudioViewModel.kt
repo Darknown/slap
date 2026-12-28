@@ -10,6 +10,7 @@ import app.slap.stickers.media.AudioPlaybackState
 import app.slap.stickers.media.AudioPreviewPlayer
 import app.slap.stickers.media.AudioRecorderController
 import app.slap.stickers.media.MediaEncoder
+import app.slap.stickers.media.StartRecordingResult
 import app.slap.stickers.media.StickerCanvasRenderer
 import app.slap.stickers.media.WhatsAppConstraints
 import app.slap.stickers.model.AnimatedSoundMode
@@ -44,7 +45,7 @@ data class AnimatedStudioUiState(
     val sourceHasAudio: Boolean = false,
     val sourceDurationMs: Long = 0L,
     val trimStartMs: Long = 0L,
-    val trimEndMs: Long = 5_000L,
+    val trimEndMs: Long = 0L,
     val firstFrameMs: Long = 0L,
     val filmstripFrames: List<Bitmap> = emptyList(),
     val scrubPreviewFrame: Bitmap? = null,
@@ -56,7 +57,7 @@ data class AnimatedStudioUiState(
     val canvasBackground: CanvasBackgroundMode = CanvasBackgroundMode.WHATSAPP_DARK,
     val activeTab: AnimatedStudioTab = AnimatedStudioTab.TRIM,
     // 4-mode Sound Track Strip
-    val soundMode: AnimatedSoundMode = AnimatedSoundMode.ORIGINAL,
+    val soundMode: AnimatedSoundMode = AnimatedSoundMode.MUTE,
     val customAudioFile: File? = null,
     val customAudioLabel: String? = null,
     val customAudioDurationMs: Long = 0L,
@@ -89,7 +90,12 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     init {
         viewModelScope.launch {
             audioPlayer.state.collect { playback ->
-                _uiState.update { it.copy(audioPlayback = playback) }
+                _uiState.update { state ->
+                    state.copy(
+                        audioPlayback = playback,
+                        statusMessage = playback.errorMessage ?: state.statusMessage
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -120,27 +126,31 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             val existing = pack?.stickers?.firstOrNull { it.id == stickerId }
             if (existing != null) {
                 viewModelScope.launch {
-                    val imgFile = repository.assetFile(packId, existing.imageFileName)
-                    val soundFile = existing.soundFileName?.let { repository.assetFile(packId, it) }?.takeIf { it.exists() }
-                    val peaks = if (soundFile != null) MediaEncoder.extractWaveformPeaks(getApplication(), soundFile) else emptyList()
-                    val soundDur = existing.soundDurationMs.takeIf { it > 0L } ?: 3_000L
-                    _uiState.update {
-                        it.copy(
-                            sourceFile = imgFile.takeIf { f -> f.exists() },
-                            isGifSource = true,
-                            sourceHasAudio = false,
-                            sourceDurationMs = 5_000L,
-                            trimStartMs = 0L,
-                            trimEndMs = 5_000L,
-                            firstFrameMs = 0L,
-                            soundMode = if (soundFile != null) AnimatedSoundMode.IMPORT else AnimatedSoundMode.MUTE,
-                            customAudioFile = soundFile,
-                            customAudioLabel = if (soundFile != null) "Attached Opus" else null,
-                            customAudioDurationMs = if (soundFile != null) soundDur else 0L,
-                            customAudioTrimStartMs = 0L,
-                            customAudioTrimEndMs = if (soundFile != null) soundDur else 0L,
-                            customAudioPeaks = peaks
-                        )
+                    try {
+                        val imgFile = repository.assetFile(packId, existing.imageFileName)
+                        val soundFile = existing.soundFileName?.let { repository.assetFile(packId, it) }?.takeIf { it.exists() }
+                        val peaks = if (soundFile != null) MediaEncoder.extractWaveformPeaks(getApplication(), soundFile) else emptyList()
+                        val soundDur = existing.soundDurationMs.takeIf { it > 0L } ?: 3_000L
+                        _uiState.update {
+                            it.copy(
+                                sourceFile = imgFile.takeIf { f -> f.exists() },
+                                isGifSource = true,
+                                sourceHasAudio = false,
+                                sourceDurationMs = 5_000L,
+                                trimStartMs = 0L,
+                                trimEndMs = 5_000L,
+                                firstFrameMs = 0L,
+                                soundMode = if (soundFile != null) AnimatedSoundMode.IMPORT else AnimatedSoundMode.MUTE,
+                                customAudioFile = soundFile,
+                                customAudioLabel = if (soundFile != null) "Attached Opus" else null,
+                                customAudioDurationMs = if (soundFile != null) soundDur else 0L,
+                                customAudioTrimStartMs = 0L,
+                                customAudioTrimEndMs = if (soundFile != null) soundDur else 0L,
+                                customAudioPeaks = peaks
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        _uiState.update { it.copy(statusMessage = "Could not open sticker: ${t.localizedMessage}") }
                     }
                 }
             }
@@ -154,9 +164,12 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             try {
                 val localFile = MediaEncoder.copyUriToTempFile(getApplication(), uri, "anim_src", "mp4")
                 val info = MediaEncoder.probeMediaInfo(localFile)
-                val defaultEnd = min(info.durationMs, WhatsAppConstraints.DEFAULT_ANIMATED_WINDOW_MS)
+                val safeDuration = info.durationMs.coerceAtLeast(100L)
+                val clampedEnd = min(safeDuration, WhatsAppConstraints.DEFAULT_ANIMATED_WINDOW_MS)
+                    .coerceIn(min(100L, safeDuration), safeDuration)
+
                 val thumbs = if (!info.isGif) {
-                    MediaEncoder.extractFilmstripThumbnails(localFile, info.durationMs, count = 8)
+                    MediaEncoder.extractFilmstripThumbnails(localFile, safeDuration, count = 8)
                 } else {
                     emptyList()
                 }
@@ -171,9 +184,9 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                         sourceFile = localFile,
                         isGifSource = info.isGif,
                         sourceHasAudio = info.hasAudio,
-                        sourceDurationMs = info.durationMs,
+                        sourceDurationMs = safeDuration,
                         trimStartMs = 0L,
-                        trimEndMs = defaultEnd.coerceAtLeast(300L),
+                        trimEndMs = clampedEnd,
                         firstFrameMs = 0L,
                         filmstripFrames = thumbs,
                         scrubPreviewFrame = firstFrameBitmap,
@@ -181,11 +194,11 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                         encodingStatus = null
                     )
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         encodingStatus = null,
-                        statusMessage = "Could not load video/GIF: ${e.localizedMessage}"
+                        statusMessage = "Could not load video/GIF: ${t.localizedMessage ?: t.javaClass.simpleName}"
                     )
                 }
             }
@@ -202,12 +215,13 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
 
     fun updateTrimRange(startMs: Long, endMs: Long) {
         val state = _uiState.value
-        val maxDur = state.sourceDurationMs.coerceAtLeast(500L)
-        val safeStart = startMs.coerceIn(0L, (maxDur - 300L).coerceAtLeast(0L))
-        val safeEnd = endMs.coerceIn(
-            (safeStart + 300L).coerceAtMost(maxDur),
-            min(maxDur, safeStart + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS)
-        )
+        val maxDur = state.sourceDurationMs.coerceAtLeast(100L)
+        val minSpan = min(300L, maxDur)
+        val maxStart = (maxDur - minSpan).coerceAtLeast(0L)
+        val safeStart = startMs.coerceIn(0L, maxStart)
+        val minEnd = min(maxDur, safeStart + minSpan)
+        val maxEnd = min(maxDur, safeStart + WhatsAppConstraints.MAX_ANIMATED_DURATION_MS).coerceAtLeast(minEnd)
+        val safeEnd = endMs.coerceIn(minEnd, maxEnd)
         val clampedFirstFrame = state.firstFrameMs.coerceIn(safeStart, safeEnd)
         _uiState.update {
             it.copy(
@@ -220,7 +234,9 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
 
     fun setFirstFrameMs(timeMs: Long) {
         val state = _uiState.value
-        val clamped = timeMs.coerceIn(state.trimStartMs, state.trimEndMs)
+        val start = state.trimStartMs.coerceAtLeast(0L)
+        val end = state.trimEndMs.coerceAtLeast(start)
+        val clamped = timeMs.coerceIn(start, end)
         _uiState.update { it.copy(firstFrameMs = clamped) }
         val file = state.sourceFile
         if (file != null && !state.isGifSource) {
@@ -344,11 +360,14 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                         customAudioDurationMs = dur,
                         customAudioTrimStartMs = 0L,
                         customAudioTrimEndMs = min(dur, clipTarget),
-                        customAudioPeaks = peaks
+                        customAudioPeaks = peaks,
+                        statusMessage = null
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(statusMessage = "Failed to import sound: ${e.localizedMessage}") }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Failed to import sound: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -356,15 +375,19 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     fun startVoiceRecording() {
         stopSyncedPreview()
         val maxCap = _uiState.value.trimmedDurationMs.coerceIn(1_000L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
-        val started = audioRecorder.startRecording(maxDurationMs = maxCap) { clip ->
-            if (clip != null) {
-                applyVoiceClip(clip.file, clip.durationMs, clip.waveformPeaks)
+        when (
+            val result = audioRecorder.startRecording(maxDurationMs = maxCap) { clip ->
+                if (clip != null) {
+                    applyVoiceClip(clip.file, clip.durationMs, clip.waveformPeaks)
+                }
             }
-        }
-        if (!started) {
-            _uiState.update { it.copy(statusMessage = "Microphone unavailable. Check permission.") }
-        } else {
-            _uiState.update { it.copy(soundMode = AnimatedSoundMode.RECORD) }
+        ) {
+            StartRecordingResult.Started -> {
+                _uiState.update { it.copy(soundMode = AnimatedSoundMode.RECORD) }
+            }
+            is StartRecordingResult.Failed -> {
+                _uiState.update { it.copy(statusMessage = result.reason) }
+            }
         }
     }
 
@@ -374,22 +397,27 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun applyVoiceClip(file: File, durationMs: Long, peaks: List<Float>) {
+        val safeDur = durationMs.coerceIn(250L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
         _uiState.update {
             it.copy(
                 soundMode = AnimatedSoundMode.RECORD,
                 customAudioFile = file,
                 customAudioLabel = "Voice Overlay",
-                customAudioDurationMs = durationMs,
+                customAudioDurationMs = safeDur,
                 customAudioTrimStartMs = 0L,
-                customAudioTrimEndMs = durationMs.coerceAtMost(WhatsAppConstraints.MAX_SOUND_DURATION_MS),
-                customAudioPeaks = peaks
+                customAudioTrimEndMs = safeDur,
+                customAudioPeaks = peaks,
+                statusMessage = null
             )
         }
     }
 
     fun updateCustomAudioTrim(startMs: Long, endMs: Long) {
+        val maxDur = _uiState.value.customAudioDurationMs.coerceAtLeast(100L)
+        val safeStart = startMs.coerceIn(0L, maxDur)
+        val safeEnd = endMs.coerceIn(safeStart, maxDur)
         _uiState.update {
-            it.copy(customAudioTrimStartMs = startMs, customAudioTrimEndMs = endMs)
+            it.copy(customAudioTrimStartMs = safeStart, customAudioTrimEndMs = safeEnd)
         }
     }
 
@@ -425,7 +453,6 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         val next = !s.isSyncedPreviewPlaying
         _uiState.update { it.copy(isSyncedPreviewPlaying = next) }
         if (next) {
-            // If using external Record/Import sound, start it synced alongside the video loop
             if ((s.soundMode == AnimatedSoundMode.RECORD || s.soundMode == AnimatedSoundMode.IMPORT) &&
                 s.customAudioFile != null
             ) {
@@ -448,6 +475,10 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(isSyncedPreviewPlaying = false) }
     }
 
+    fun showMessage(message: String) {
+        _uiState.update { it.copy(statusMessage = message) }
+    }
+
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
     }
@@ -466,7 +497,6 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             var tempOpus: File? = null
 
             try {
-                // 1. Optional transparent 512x512 text overlay PNG for FFmpeg compositing
                 if (state.textOverlays.isNotEmpty()) {
                     overlayPng = File(workDir, "txt_ov_${System.currentTimeMillis()}.png")
                     withContext(Dispatchers.Default) {
@@ -478,7 +508,6 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
 
-                // 2. Encode animated WebP via automatic compression loop (15/75 -> 12/60 -> 10/45 -> 8/30 <= 500 KB)
                 tempWebp = File(workDir, "anim_${System.currentTimeMillis()}.webp")
                 val webpResult = MediaEncoder.encodeAnimatedStickerWebp(
                     inputFile = source,
@@ -496,7 +525,6 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                     }
                 )
 
-                // 3. Encode attached sound track (if not Mute) via mandatory Opus filter chain
                 var opusDurationMs = 0L
                 val soundCandidate: Triple<File, Long, Long>? = when (state.soundMode) {
                     AnimatedSoundMode.ORIGINAL -> if (state.sourceHasAudio) {
@@ -535,12 +563,12 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
 
                 _uiState.update { it.copy(isSaving = false, encodingStatus = null) }
                 onSaved()
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         isSaving = false,
                         encodingStatus = null,
-                        statusMessage = e.localizedMessage ?: "Failed to encode animated sticker."
+                        statusMessage = t.localizedMessage ?: "Failed to encode animated sticker (${t.javaClass.simpleName})."
                     )
                 }
             } finally {

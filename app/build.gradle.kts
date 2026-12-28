@@ -18,6 +18,10 @@ android {
     val contentProviderAuthority = "$applicationId.stickercontentprovider"
     manifestPlaceholders["contentProviderAuthority"] = contentProviderAuthority
     buildConfigField("String", "CONTENT_PROVIDER_AUTHORITY", "\"$contentProviderAuthority\"")
+
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
   }
 
   val releaseKeystorePath = System.getenv("SLAP_KEYSTORE_PATH")
@@ -70,7 +74,7 @@ android {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
     jniLibs {
-      useLegacyPackaging = false
+      useLegacyPackaging = true
     }
   }
 
@@ -116,6 +120,7 @@ dependencies {
 
   implementation(libs.mlkit.subject.segmentation)
   implementation(libs.ffmpeg.kit.full)
+  implementation(libs.smart.exception.java)
 
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)

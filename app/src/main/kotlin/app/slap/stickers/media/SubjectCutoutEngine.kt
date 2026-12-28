@@ -38,7 +38,7 @@ object SubjectCutoutEngine {
                 .addApi(segmenter)
                 .build()
             moduleInstall.installModules(request)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Best-effort prefetch; offline devices with already-cached model skip cleanly.
         }
     }
@@ -69,8 +69,8 @@ object SubjectCutoutEngine {
             val maskBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             maskBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
             CutoutResult.Success(maskBitmap)
-        } catch (e: Exception) {
-            val hint = e.localizedMessage.orEmpty()
+        } catch (t: Throwable) {
+            val hint = t.localizedMessage.orEmpty()
             val readable = if (hint.contains("Waiting for", ignoreCase = true) || hint.contains("download", ignoreCase = true)) {
                 "ML Kit model is preparing on-device. Retry in a moment or use the manual brush."
             } else {

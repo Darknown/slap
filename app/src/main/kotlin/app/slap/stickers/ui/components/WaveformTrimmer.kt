@@ -75,6 +75,9 @@ fun SoundStripControl(
     modifier: Modifier = Modifier
 ) {
     val haptics = LocalHapticFeedback.current
+    val currentOnStartRecord by androidx.compose.runtime.rememberUpdatedState(onStartRecord)
+    val currentOnStopRecord by androidx.compose.runtime.rememberUpdatedState(onStopRecord)
+    val currentOnImportAudio by androidx.compose.runtime.rememberUpdatedState(onImportAudio)
 
     Column(
         modifier = modifier
@@ -146,10 +149,10 @@ fun SoundStripControl(
             Spacer(modifier = Modifier.height(10.dp))
             WaveformTrimmerCanvas(
                 peaks = if (isRecording) liveRecordingPeaks else peaks,
-                durationMs = if (isRecording) maxWindowMs else durationMs.coerceAtLeast(500L),
+                durationMs = if (isRecording) maxWindowMs.coerceAtLeast(100L) else durationMs.coerceAtLeast(100L),
                 trimStartMs = if (isRecording) 0L else trimStartMs,
                 trimEndMs = if (isRecording) recordingElapsedMs.coerceAtLeast(100L) else trimEndMs,
-                maxWindowMs = maxWindowMs,
+                maxWindowMs = maxWindowMs.coerceAtLeast(100L),
                 isRecording = isRecording,
                 isPlaying = isPlaying,
                 playbackProgress = playbackProgress,
@@ -180,9 +183,9 @@ fun SoundStripControl(
                         detectTapGestures(
                             onPress = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onStartRecord()
+                                currentOnStartRecord()
                                 tryAwaitRelease()
-                                onStopRecord()
+                                currentOnStopRecord()
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         )
@@ -214,7 +217,7 @@ fun SoundStripControl(
                     .background(SlapColors.Void)
                     .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
                     .pointerInput(Unit) {
-                        detectTapGestures(onTap = { onImportAudio() })
+                        detectTapGestures(onTap = { currentOnImportAudio() })
                     }
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -250,9 +253,12 @@ fun WaveformTrimmerCanvas(
     modifier: Modifier = Modifier
 ) {
     val haptics = LocalHapticFeedback.current
-    val safeDuration = durationMs.coerceAtLeast(500L)
-    val startFrac = (trimStartMs.toFloat() / safeDuration).coerceIn(0f, 1f)
-    val endFrac = (trimEndMs.toFloat() / safeDuration).coerceIn(startFrac, 1f)
+    val safeDuration = durationMs.coerceAtLeast(100L)
+    val minLen = min(300L, safeDuration)
+    val clampedStart = trimStartMs.coerceIn(0L, (safeDuration - minLen).coerceAtLeast(0L))
+    val clampedEnd = trimEndMs.coerceIn((clampedStart + minLen).coerceAtMost(safeDuration), safeDuration)
+    val startFrac = (clampedStart.toFloat() / safeDuration).coerceIn(0f, 1f)
+    val endFrac = (clampedEnd.toFloat() / safeDuration).coerceIn(startFrac, 1f)
 
     // 0 = none, 1 = left handle, 2 = right handle
     var draggingHandle by remember { mutableIntStateOf(0) }
@@ -263,7 +269,7 @@ fun WaveformTrimmerCanvas(
             .height(52.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(SlapColors.Void)
-            .pointerInput(safeDuration, trimStartMs, trimEndMs, isRecording) {
+            .pointerInput(safeDuration, clampedStart, clampedEnd, maxWindowMs, isRecording) {
                 if (isRecording) return@pointerInput
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
@@ -276,17 +282,18 @@ fun WaveformTrimmerCanvas(
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
                         val deltaMs = ((dragAmount / size.width.coerceAtLeast(1)) * safeDuration).toLong()
-                        val minLen = 300L
+                        val safeMaxWindow = maxWindowMs.coerceAtLeast(minLen)
                         if (draggingHandle == 1) {
-                            val newStart = (trimStartMs + deltaMs).coerceIn(0L, (trimEndMs - minLen).coerceAtLeast(0L))
-                            val clampedEnd = min(trimEndMs, newStart + maxWindowMs)
-                            onTrimChanged(newStart, max(newStart + minLen, clampedEnd))
+                            val maxStart = (clampedEnd - minLen).coerceAtLeast(0L)
+                            val newStart = (clampedStart + deltaMs).coerceIn(0L, maxStart)
+                            val maxEnd = min(safeDuration, newStart + safeMaxWindow)
+                            val newEnd = clampedEnd.coerceIn(min(safeDuration, newStart + minLen), maxEnd.coerceAtLeast(min(safeDuration, newStart + minLen)))
+                            onTrimChanged(newStart, newEnd)
                         } else if (draggingHandle == 2) {
-                            val newEnd = (trimEndMs + deltaMs).coerceIn(
-                                (trimStartMs + minLen).coerceAtMost(safeDuration),
-                                min(safeDuration, trimStartMs + maxWindowMs)
-                            )
-                            onTrimChanged(trimStartMs, newEnd)
+                            val minEnd = min(safeDuration, clampedStart + minLen)
+                            val maxEnd = min(safeDuration, clampedStart + safeMaxWindow).coerceAtLeast(minEnd)
+                            val newEnd = (clampedEnd + deltaMs).coerceIn(minEnd, maxEnd)
+                            onTrimChanged(clampedStart, newEnd)
                         }
                     }
                 )

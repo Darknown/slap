@@ -17,8 +17,12 @@ class SlapApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogStore.install(this)
         packRepository = StickerPackRepository(applicationContext)
-        SubjectCutoutEngine.warmUpModel(applicationContext)
+        try {
+            SubjectCutoutEngine.warmUpModel(applicationContext)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
