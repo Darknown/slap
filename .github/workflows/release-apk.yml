@@ -49,7 +49,7 @@ jobs:
           SLAP_KEYSTORE_PASSWORD: ${{ secrets.SLAP_KEYSTORE_PASSWORD }}
           SLAP_KEY_ALIAS: ${{ secrets.SLAP_KEY_ALIAS }}
           SLAP_KEY_PASSWORD: ${{ secrets.SLAP_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease assembleDebug --stacktrace
+        run: ./gradlew assembleDebug assembleRelease --stacktrace
 
       - name: Stage APK filenames
         shell: bash
