@@ -106,7 +106,7 @@ class WhatsAppConstraintsTest {
     }
 
     @Test
-    fun `short 2-second video animated webp command clamps cleanly`() {
+    fun `short 2-second video animated webp command clamps cleanly and uses FFmpeg 8 flags`() {
         val cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
             inputPath = "/cache/short_2s.mp4",
             outputPath = "/cache/short_2s.webp",
@@ -117,7 +117,29 @@ class WhatsAppConstraintsTest {
             squareCrop = true,
             cornerRadiusPx = 0
         )
+        assertFalse(cmd.contains("-preset"))
+        assertFalse(cmd.contains("-vsync"))
+        assertTrue(cmd.contains("-c:v libwebp_anim -lossless 0 -compression_level 4 -q:v 75 -loop 0 -an -fps_mode passthrough"))
+        assertTrue(cmd.contains("-f webp"))
         assertTrue(cmd.contains("duration=2.000"))
         assertTrue(cmd.contains("-t 2.000"))
+    }
+
+    @Test
+    fun `animated webp command supports libwebp fallback codec`() {
+        val cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
+            inputPath = "/cache/clip.mp4",
+            outputPath = "/cache/clip.webp",
+            startSec = 0.0,
+            durationSec = 3.0,
+            firstFrameOffsetSec = 0.0,
+            tier = AnimatedEncodingTier(12, 60),
+            squareCrop = true,
+            cornerRadiusPx = 0,
+            videoCodec = "libwebp"
+        )
+        assertFalse(cmd.contains("-preset"))
+        assertTrue(cmd.contains("-c:v libwebp -lossless 0 -compression_level 4 -q:v 60 -loop 0 -an -fps_mode passthrough"))
+        assertTrue(cmd.contains("-f webp"))
     }
 }

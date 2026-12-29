@@ -11,9 +11,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Log
-import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.FFprobeKit
-import com.arthenica.ffmpegkit.ReturnCode
+import com.antonkarpenko.ffmpegkit.FFmpegKit
+import com.antonkarpenko.ffmpegkit.FFprobeKit
+import com.antonkarpenko.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -177,7 +177,7 @@ object MediaEncoder {
     /**
      * Runs the mandatory automatic compression loop for animated WebP stickers:
      * 15fps/q75 -> 12fps/q60 -> 10fps/q45 -> 8fps/q30 (and emergency 6fps/q20)
-     * until strictly <= 500 KB.
+     * until strictly <= 500 KB. Falls back from `libwebp_anim` to `libwebp` if needed.
      */
     suspend fun encodeAnimatedStickerWebp(
         inputFile: File,
@@ -197,12 +197,14 @@ object MediaEncoder {
         val durationSec = durationMs / 1000.0
         val firstOffsetSec = firstOffsetMs / 1000.0
 
+        var activeCodec = "libwebp_anim"
         var lastError = "Encoding failed"
+
         for (tier in WhatsAppConstraints.ANIMATED_COMPRESSION_TIERS) {
             onTierAttempt?.invoke(tier)
             if (outputFile.exists()) outputFile.delete()
 
-            val cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
+            var cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
                 inputPath = inputFile.absolutePath,
                 outputPath = outputFile.absolutePath,
                 startSec = startSec,
@@ -211,11 +213,38 @@ object MediaEncoder {
                 tier = tier,
                 squareCrop = squareCrop,
                 cornerRadiusPx = cornerRadiusPx,
-                overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath
+                overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath,
+                videoCodec = activeCodec
             )
 
             try {
-                val session = FFmpegKit.execute(cmd)
+                var session = FFmpegKit.execute(cmd)
+
+                // If libwebp_anim is unavailable on a build, retry immediately with libwebp
+                if (!ReturnCode.isSuccess(session.returnCode) && activeCodec == "libwebp_anim") {
+                    val tail = extractLastErrorLines(session.output, session.failStackTrace)
+                    if (tail.contains("Unknown encoder", ignoreCase = true) ||
+                        tail.contains("libwebp_anim", ignoreCase = true)
+                    ) {
+                        Log.w(TAG, "libwebp_anim unavailable, falling back to libwebp. cmd=$cmd | $tail")
+                        activeCodec = "libwebp"
+                        if (outputFile.exists()) outputFile.delete()
+                        cmd = WhatsAppConstraints.buildAnimatedWebpCommand(
+                            inputPath = inputFile.absolutePath,
+                            outputPath = outputFile.absolutePath,
+                            startSec = startSec,
+                            durationSec = durationSec,
+                            firstFrameOffsetSec = firstOffsetSec,
+                            tier = tier,
+                            squareCrop = squareCrop,
+                            cornerRadiusPx = cornerRadiusPx,
+                            overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath,
+                            videoCodec = activeCodec
+                        )
+                        session = FFmpegKit.execute(cmd)
+                    }
+                }
+
                 if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
                     val size = outputFile.length()
                     if (WhatsAppConstraints.isValidAnimatedStickerSize(size)) {
@@ -227,10 +256,21 @@ object MediaEncoder {
                     }
                     lastError = "Output ${size / 1024} KB exceeded 500 KB at ${tier.fps}fps/q${tier.quality}"
                 } else {
-                    lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg failed"
+                    val stderrTail = extractLastErrorLines(session.output, session.failStackTrace)
+                    Log.e(TAG, "Animated WebP FFmpeg failed. cmd=$cmd\nstderr=$stderrTail")
+                    lastError = stderrTail
+                    // Do not keep retrying lower FPS tiers on a hard FFmpeg argument/codec error
+                    if (stderrTail.contains("Unrecognized option", ignoreCase = true) ||
+                        stderrTail.contains("Unknown encoder", ignoreCase = true) ||
+                        stderrTail.contains("Option not found", ignoreCase = true)
+                    ) {
+                        throw IllegalStateException("FFmpeg error: $stderrTail")
+                    }
                 }
+            } catch (e: IllegalStateException) {
+                throw e
             } catch (t: Throwable) {
-                Log.e(TAG, "FFmpegKit.execute threw during animated WebP encode", t)
+                Log.e(TAG, "FFmpegKit.execute threw during animated WebP encode. cmd=$cmd", t)
                 throw IllegalStateException("FFmpeg native encoder error: ${t.localizedMessage ?: t.javaClass.simpleName}", t)
             }
         }
@@ -276,14 +316,26 @@ object MediaEncoder {
                     }
                     lastError = "Opus file ${size / 1024} KB exceeded 256 KB at ${bitrate}k"
                 } else {
-                    lastError = session.failStackTrace ?: session.output?.takeLast(240) ?: "FFmpeg Opus encode failed"
+                    val stderrTail = extractLastErrorLines(session.output, session.failStackTrace)
+                    Log.e(TAG, "Opus FFmpeg failed. cmd=$cmd\nstderr=$stderrTail")
+                    lastError = stderrTail
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "FFmpegKit.execute threw during Opus encode", t)
+                Log.e(TAG, "FFmpegKit.execute threw during Opus encode. cmd=$cmd", t)
                 throw IllegalStateException("FFmpeg native audio encoder error: ${t.localizedMessage ?: t.javaClass.simpleName}", t)
             }
         }
         throw IllegalStateException("Unable to encode valid WhatsApp Opus sound: $lastError")
+    }
+
+    private fun extractLastErrorLines(output: String?, failStackTrace: String?, maxLines: Int = 3): String {
+        val raw = output?.takeIf { it.isNotBlank() } ?: failStackTrace.orEmpty()
+        val lines = raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (lines.isEmpty()) return "FFmpeg exited with error"
+        return lines.takeLast(maxLines).joinToString(" | ")
     }
 
     suspend fun probeMediaInfo(file: File): MediaProbeInfo = withContext(Dispatchers.IO) {

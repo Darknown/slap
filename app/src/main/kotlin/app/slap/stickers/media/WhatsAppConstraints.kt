@@ -93,9 +93,9 @@ object WhatsAppConstraints {
     }
 
     /**
-     * Builds the FFmpeg command to convert a video/GIF segment into a 512x512 animated WebP
+     * Builds the FFmpeg 8-compatible command to convert a video/GIF segment into a 512x512 animated WebP
      * with optional square-crop or fit-with-transparency, corner rounding, first-frame rotation,
-     * and optional PNG text overlay.
+     * and optional PNG text overlay. Supports `libwebp_anim` (default) and `libwebp` fallback.
      */
     fun buildAnimatedWebpCommand(
         inputPath: String,
@@ -106,7 +106,8 @@ object WhatsAppConstraints {
         tier: AnimatedEncodingTier,
         squareCrop: Boolean,
         cornerRadiusPx: Int,
-        overlayPngPath: String? = null
+        overlayPngPath: String? = null,
+        videoCodec: String = "libwebp_anim"
     ): String {
         val clampedDuration = durationSec.coerceIn(0.25, 10.0)
         val clampedOffset = firstFrameOffsetSec.coerceIn(0.0, (clampedDuration - 0.1).coerceAtLeast(0.0))
@@ -156,16 +157,16 @@ object WhatsAppConstraints {
             }
             append("-filter_complex \"").append(filterGraph).append("\" ")
             append("-map \"").append(mapTarget).append("\" ")
-            append("-an ")
-            append("-c:v libwebp_anim ")
+            append("-c:v ").append(videoCodec).append(' ')
             append("-lossless 0 ")
-            append("-compression_level 6 ")
+            append("-compression_level 4 ")
             append("-q:v ").append(tier.quality).append(' ')
             append("-loop 0 ")
-            append("-preset default ")
-            append("-vsync 0 ")
+            append("-an ")
+            append("-fps_mode passthrough ")
             append("-t ").append(formatSeconds(clampedDuration)).append(' ')
             append("-map_metadata -1 ")
+            append("-f webp ")
             append(quotePath(outputPath))
         }
     }
