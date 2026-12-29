@@ -1,6 +1,7 @@
 package app.slap.stickers.ui.studio
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -40,8 +43,11 @@ import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Circle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.RoundedCorner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,12 +59,13 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,13 +83,22 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.slap.stickers.model.CutoutMode
+import app.slap.stickers.model.TextOverlayState
 import app.slap.stickers.model.TextOverlayStyle
 import app.slap.stickers.ui.components.ChatCanvasSurface
+import app.slap.stickers.ui.components.EmojiPickerSheet
+import app.slap.stickers.ui.components.EmojiTagPill
+import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.SoundStripControl
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTabularStyle
@@ -114,12 +130,30 @@ fun StaticStudioScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
+    var showEmojiSheet by remember { mutableStateOf(false) }
+    var pendingAutoRecord by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
         if (!msg.isNullOrBlank()) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearStatusMessage()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                viewModel.stopVoiceRecording()
+                viewModel.stopAudioPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.stopVoiceRecording()
+            viewModel.stopAudioPreview()
         }
     }
 
@@ -132,7 +166,7 @@ fun StaticStudioScreen(
     }
 
     val audioPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             viewModel.importAudioFromUri(uri)
@@ -142,19 +176,45 @@ fun StaticStudioScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        viewModel.showMessage(
-            if (granted) "Microphone ready — press and hold to record."
-            else "Microphone permission denied."
-        )
+        val autoStart = pendingAutoRecord
+        pendingAutoRecord = false
+        if (granted) {
+            if (autoStart) {
+                viewModel.startVoiceRecording()
+            } else {
+                viewModel.showMessage("Microphone ready — tap Record to start.")
+            }
+        } else {
+            viewModel.showMessage("Microphone permission denied.")
+        }
+    }
+
+    fun launchPhotoPicker() {
+        try {
+            photoPicker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showMessage("No photo picker available on this device.")
+        }
+    }
+
+    fun launchAudioPicker() {
+        try {
+            audioPicker.launch(arrayOf("audio/*"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showMessage("No audio file picker available on this device.")
+        }
     }
 
     // Track active touch position for the magnifying loupe during manual brush edits
     var loupeTouchPos by remember { mutableStateOf<Offset?>(null) }
     var canvasPxSize by remember { mutableStateOf(IntSize.Zero) }
+    val isEditing = state.editingStickerId != null
 
     Scaffold(
         containerColor = SlapColors.Void,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SlapSnackbarHost(snackbarHostState) },
         topBar = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -163,7 +223,11 @@ fun StaticStudioScreen(
                     .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                IconButton(onClick = onBack) {
+                IconButton(onClick = {
+                    viewModel.stopVoiceRecording()
+                    viewModel.stopAudioPreview()
+                    onBack()
+                }) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
@@ -171,19 +235,13 @@ fun StaticStudioScreen(
                     )
                 }
                 Text(
-                    text = "Static Studio",
+                    text = if (isEditing) "Edit Sticker" else "Static Studio",
                     style = SlapTypography.titleLarge,
                     color = SlapColors.InkPrimary,
                     modifier = Modifier.weight(1f)
                 )
 
-                IconButton(
-                    onClick = {
-                        photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
-                ) {
+                IconButton(onClick = ::launchPhotoPicker) {
                     Icon(
                         imageVector = Icons.Rounded.AddPhotoAlternate,
                         contentDescription = "Pick photo",
@@ -220,7 +278,7 @@ fun StaticStudioScreen(
                     } else {
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Save", style = SlapTypography.labelLarge)
+                        Text(if (isEditing) "Update" else "Save", style = SlapTypography.labelLarge)
                     }
                 }
             }
@@ -231,9 +289,11 @@ fun StaticStudioScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .navigationBarsPadding()
+                .imePadding()
         ) {
-            // Editor Square Canvas with 1-tap Chat Background Toggle
+            // Editor Square Canvas with Emoji Tag Pill (TopStart) & 1-tap Chat Background Toggle (TopEnd)
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
@@ -241,8 +301,15 @@ fun StaticStudioScreen(
                 ChatCanvasSurface(
                     mode = state.canvasBackground,
                     onCycleMode = viewModel::cycleCanvasBackground,
+                    topStartContent = {
+                        EmojiTagPill(
+                            emojis = state.emojis,
+                            onClick = { showEmojiSheet = true }
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 336.dp)
                         .aspectRatio(1f)
                         .onSizeChanged { canvasPxSize = it }
                 ) {
@@ -252,11 +319,7 @@ fun StaticStudioScreen(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable {
-                                    photoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                }
+                                .clickable(onClick = ::launchPhotoPicker)
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Icon(
@@ -275,13 +338,14 @@ fun StaticStudioScreen(
                         }
                     } else {
                         val isBrushActive = state.brushTool != StaticBrushTool.NONE
+                        val previewImageBitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() }
                         Image(
-                            bitmap = previewBitmap.asImageBitmap(),
+                            bitmap = previewImageBitmap,
                             contentDescription = "Sticker preview",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(isBrushActive, state.brushRadiusNormalized) {
+                                .pointerInput(isBrushActive) {
                                     if (isBrushActive) {
                                         detectDragGestures(
                                             onDragStart = { offset ->
@@ -363,6 +427,7 @@ fun StaticStudioScreen(
             ) {
                 StaticStudioTab.entries.forEach { tab ->
                     val selected = state.activeTab == tab
+                    val showSoundDot = tab == StaticStudioTab.SOUND && (state.isRecording || state.audioSourceFile != null)
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -380,11 +445,31 @@ fun StaticStudioScreen(
                                 viewModel.selectTab(tab)
                             }
                     ) {
-                        Text(
-                            text = tab.label,
-                            style = SlapTypography.labelLarge,
-                            color = if (selected) SlapColors.AcidLimeInk else SlapColors.InkPrimary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = tab.label,
+                                style = SlapTypography.labelLarge,
+                                color = if (selected) SlapColors.AcidLimeInk else SlapColors.InkPrimary
+                            )
+                            if (showSoundDot) {
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                state.isRecording -> SlapColors.SignalRed
+                                                selected -> SlapColors.AcidLimeInk
+                                                else -> SlapColors.AcidLime
+                                            }
+                                        )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -402,9 +487,9 @@ fun StaticStudioScreen(
                 when (state.activeTab) {
                     StaticStudioTab.CUTOUT -> CutoutPanel(
                         state = state,
-                        onToggleCutout = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.toggleSmartCutout()
+                        onSelectCutoutMode = { mode ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.selectCutoutMode(mode)
                         },
                         onSelectBrush = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -446,9 +531,13 @@ fun StaticStudioScreen(
                         playbackProgress = state.audioPlayback.progress,
                         hasAudio = state.audioSourceFile != null,
                         audioLabel = state.audioLabel,
+                        encodedOpusSizeBytes = state.masteredOpusSizeBytes,
+                        isMasteringAudio = state.isMasteringAudio,
+                        audioFx = state.audioFx,
+                        onSelectAudioFx = viewModel::selectAudioFx,
                         onTrimChanged = viewModel::updateAudioTrim,
                         onTogglePlay = viewModel::toggleAudioPreview,
-                        onImportAudio = { audioPicker.launch("audio/*") },
+                        onImportAudio = ::launchAudioPicker,
                         onStartRecord = {
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
@@ -457,6 +546,7 @@ fun StaticStudioScreen(
                             if (granted) {
                                 viewModel.startVoiceRecording()
                             } else {
+                                pendingAutoRecord = true
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         },
@@ -466,6 +556,14 @@ fun StaticStudioScreen(
                 }
             }
         }
+    }
+
+    if (showEmojiSheet) {
+        EmojiPickerSheet(
+            selectedEmojis = state.emojis,
+            onEmojisChanged = viewModel::setEmojis,
+            onDismiss = { showEmojiSheet = false }
+        )
     }
 }
 
@@ -532,105 +630,129 @@ private fun MagnifyingLoupe(
 @Composable
 private fun CutoutPanel(
     state: StaticStudioUiState,
-    onToggleCutout: () -> Unit,
+    onSelectCutoutMode: (CutoutMode) -> Unit,
     onSelectBrush: (StaticBrushTool) -> Unit,
     onBrushSizeChange: (Float) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // 1-tap Smart Cutout + Undo/Redo
+    val hasSource = state.sourceBitmap != null
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Row 1: 4 Shape Cutout Preset Pills (Smart AI / Circle / Rounded / Original)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            CutoutMode.entries.forEach { mode ->
+                val selected = state.cutoutMode == mode
+                val icon = when (mode) {
+                    CutoutMode.SMART_AI -> Icons.Rounded.AutoFixHigh
+                    CutoutMode.CIRCLE -> Icons.Rounded.Circle
+                    CutoutMode.ROUNDED_SQUARE -> Icons.Rounded.RoundedCorner
+                    CutoutMode.ORIGINAL -> Icons.Rounded.Image
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.16f) else SlapColors.Deck)
+                        .border(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable(enabled = hasSource && !state.isRunningCutout) {
+                            onSelectCutoutMode(mode)
+                        }
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = when {
+                            !hasSource -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                            selected -> SlapColors.AcidLime
+                            else -> SlapColors.InkMuted
+                        },
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = mode.label,
+                        style = SlapTypography.labelSmall,
+                        color = when {
+                            !hasSource -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                            selected -> SlapColors.AcidLime
+                            else -> SlapColors.InkPrimary
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Row 2: Manual Erase / Restore brush + Undo / Redo
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (state.isCutoutEnabled) SlapColors.AcidLime else SlapColors.Deck)
-                    .border(
-                        1.dp,
-                        if (state.isCutoutEnabled) SlapColors.AcidLime else SlapColors.Hairline,
-                        RoundedCornerShape(12.dp)
-                    )
-                    .clickable(enabled = state.sourceBitmap != null && !state.isRunningCutout) {
-                        onToggleCutout()
-                    }
-                    .padding(horizontal = 12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoFixHigh,
-                    contentDescription = null,
-                    tint = if (state.isCutoutEnabled) SlapColors.AcidLimeInk else SlapColors.AcidLime,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (state.isCutoutEnabled) "Smart Cutout ON" else "Smart Cutout",
-                    style = SlapTypography.labelLarge,
-                    color = if (state.isCutoutEnabled) SlapColors.AcidLimeInk else SlapColors.InkPrimary
-                )
-            }
-
-            IconButton(
-                onClick = onUndo,
-                enabled = state.brushStrokes.isNotEmpty(),
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(SlapColors.Deck)
-                    .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Undo,
-                    contentDescription = "Undo",
-                    tint = if (state.brushStrokes.isNotEmpty()) SlapColors.InkPrimary else SlapColors.InkMuted
-                )
-            }
-
-            IconButton(
-                onClick = onRedo,
-                enabled = state.redoStrokes.isNotEmpty(),
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(SlapColors.Deck)
-                    .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Redo,
-                    contentDescription = "Redo",
-                    tint = if (state.redoStrokes.isNotEmpty()) SlapColors.InkPrimary else SlapColors.InkMuted
-                )
-            }
-        }
-
-        // Manual Erase / Restore brush toggle
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
             BrushModeButton(
-                label = "Erase Brush",
+                label = "Erase",
                 icon = Icons.Rounded.CleaningServices,
                 active = state.brushTool == StaticBrushTool.ERASE,
+                enabled = hasSource,
                 activeColor = SlapColors.SignalRed,
                 onClick = { onSelectBrush(StaticBrushTool.ERASE) },
                 modifier = Modifier.weight(1f)
             )
             BrushModeButton(
-                label = "Restore Brush",
+                label = "Restore",
                 icon = Icons.Rounded.Brush,
                 active = state.brushTool == StaticBrushTool.RESTORE,
+                enabled = hasSource,
                 activeColor = SlapColors.AcidLime,
                 onClick = { onSelectBrush(StaticBrushTool.RESTORE) },
                 modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = onUndo,
+                enabled = state.brushStrokes.isNotEmpty(),
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SlapColors.Deck)
+                    .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Undo,
+                    contentDescription = "Undo",
+                    tint = if (state.brushStrokes.isNotEmpty()) SlapColors.InkPrimary else SlapColors.InkMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = onRedo,
+                enabled = state.redoStrokes.isNotEmpty(),
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SlapColors.Deck)
+                    .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Redo,
+                    contentDescription = "Redo",
+                    tint = if (state.redoStrokes.isNotEmpty()) SlapColors.InkPrimary else SlapColors.InkMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         if (state.brushTool != StaticBrushTool.NONE) {
@@ -639,10 +761,10 @@ private fun CutoutPanel(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Brush",
+                    text = "Size",
                     style = SlapTypography.labelMedium,
                     color = SlapColors.InkMuted,
-                    modifier = Modifier.width(52.dp)
+                    modifier = Modifier.width(44.dp)
                 )
                 Slider(
                     value = state.brushRadiusNormalized,
@@ -671,6 +793,7 @@ private fun BrushModeButton(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     active: Boolean,
+    enabled: Boolean,
     activeColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -679,29 +802,70 @@ private fun BrushModeButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(42.dp)
+            .height(40.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(if (active) activeColor.copy(alpha = 0.16f) else SlapColors.Deck)
+            .background(if (active && enabled) activeColor.copy(alpha = 0.16f) else SlapColors.Deck)
             .border(
-                width = if (active) 1.5.dp else 1.dp,
-                color = if (active) activeColor else SlapColors.Hairline,
+                width = if (active && enabled) 1.5.dp else 1.dp,
+                color = if (active && enabled) activeColor else SlapColors.Hairline,
                 shape = RoundedCornerShape(10.dp)
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (active) activeColor else SlapColors.InkMuted,
+            tint = when {
+                !enabled -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                active -> activeColor
+                else -> SlapColors.InkMuted
+            },
             modifier = Modifier.size(16.dp)
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
             text = label,
             style = SlapTypography.labelLarge,
-            color = if (active) activeColor else SlapColors.InkPrimary
+            color = when {
+                !enabled -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                active -> activeColor
+                else -> SlapColors.InkPrimary
+            }
         )
     }
+}
+
+@Composable
+private fun SwatchCircle(
+    argb: Int,
+    selected: Boolean,
+    sizeDp: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit
+) {
+    val isDarkSwatch = argb == 0xFF0A0A0C.toInt()
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(sizeDp)
+            .clip(CircleShape)
+            .then(
+                if (selected) {
+                    Modifier
+                        .border(2.dp, SlapColors.InkPrimary, CircleShape)
+                        .padding(3.dp)
+                } else {
+                    Modifier
+                }
+            )
+            .clip(CircleShape)
+            .background(Color(argb))
+            .border(
+                width = 1.dp,
+                color = if (isDarkSwatch) SlapColors.SwatchBorderDark else SlapColors.Hairline,
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick)
+    ) {}
 }
 
 @Composable
@@ -746,18 +910,11 @@ private fun OutlinePanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlineSwatches.forEach { argb ->
-                val selected = argb == colorArgb
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color(argb))
-                        .border(
-                            width = if (selected) 2.5.dp else 1.dp,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                            shape = CircleShape
-                        )
-                        .clickable { onColorSelect(argb) }
+                SwatchCircle(
+                    argb = argb,
+                    selected = argb == colorArgb,
+                    sizeDp = 34.dp,
+                    onClick = { onColorSelect(argb) }
                 )
             }
         }
@@ -766,14 +923,30 @@ private fun OutlinePanel(
 
 @Composable
 fun TextOverlayPanel(
-    currentOverlay: app.slap.stickers.model.TextOverlayState?,
+    currentOverlay: TextOverlayState?,
     onApply: (String, TextOverlayStyle, Int, Int) -> Unit,
     onRemove: () -> Unit
 ) {
-    var draft by remember(currentOverlay?.id) { mutableStateOf(currentOverlay?.text.orEmpty()) }
-    var style by remember(currentOverlay?.id) { mutableStateOf(currentOverlay?.style ?: TextOverlayStyle.IMPACT) }
-    var textColor by remember(currentOverlay?.id) { mutableStateOf(currentOverlay?.textColorArgb ?: 0xFFFFFFFF.toInt()) }
+    var draft by remember { mutableStateOf(currentOverlay?.text.orEmpty()) }
+    var style by remember { mutableStateOf(currentOverlay?.style ?: TextOverlayStyle.IMPACT) }
+    var textColor by remember { mutableIntStateOf(currentOverlay?.textColorArgb ?: 0xFFFFFFFF.toInt()) }
+    var syncedOverlayId by remember { mutableStateOf(currentOverlay?.id) }
     val strokeColor = if (textColor == 0xFF0A0A0C.toInt()) 0xFFFFFFFF.toInt() else 0xFF0A0A0C.toInt()
+
+    // Sync only when switching to an externally loaded or different overlay (never reset cursor/spaces on first-char creation!)
+    LaunchedEffect(currentOverlay?.id) {
+        val ov = currentOverlay
+        if (ov != null && ov.id != syncedOverlayId) {
+            syncedOverlayId = ov.id
+            if (draft.trim() != ov.text) {
+                draft = ov.text
+            }
+            style = ov.style
+            textColor = ov.textColorArgb
+        } else if (ov == null) {
+            syncedOverlayId = null
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -784,13 +957,14 @@ fun TextOverlayPanel(
             OutlinedTextField(
                 value = draft,
                 onValueChange = {
-                    if (it.length <= 48) {
+                    if (it.length <= 64) {
                         draft = it
                         onApply(it, style, textColor, strokeColor)
                     }
                 },
-                placeholder = { Text("Type caption (drag & pinch on canvas)") },
-                singleLine = true,
+                placeholder = { Text("Add caption…", color = SlapColors.InkMuted) },
+                singleLine = false,
+                maxLines = 2,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = SlapColors.AcidLime,
                     unfocusedBorderColor = SlapColors.Hairline,
@@ -845,22 +1019,15 @@ fun TextOverlayPanel(
             Spacer(modifier = Modifier.weight(1f))
 
             listOf(0xFFFFFFFF.toInt(), 0xFFCCFF00.toInt(), 0xFFFF3B5C.toInt(), 0xFF0A0A0C.toInt()).forEach { argb ->
-                val selected = textColor == argb
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(Color(argb))
-                        .border(
-                            width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            textColor = argb
-                            val newStroke = if (argb == 0xFF0A0A0C.toInt()) 0xFFFFFFFF.toInt() else 0xFF0A0A0C.toInt()
-                            if (draft.isNotBlank()) onApply(draft, style, argb, newStroke)
-                        }
+                SwatchCircle(
+                    argb = argb,
+                    selected = textColor == argb,
+                    sizeDp = 28.dp,
+                    onClick = {
+                        textColor = argb
+                        val newStroke = if (argb == 0xFF0A0A0C.toInt()) 0xFFFFFFFF.toInt() else 0xFF0A0A0C.toInt()
+                        if (draft.isNotBlank()) onApply(draft, style, argb, newStroke)
+                    }
                 )
             }
         }

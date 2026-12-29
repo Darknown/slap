@@ -19,8 +19,13 @@ private val SlapDarkColorScheme = darkColorScheme(
     onSurface = SlapColors.InkPrimary,
     surfaceVariant = SlapColors.Deck,
     onSurfaceVariant = SlapColors.InkMuted,
+    surfaceContainer = SlapColors.Deck,
+    surfaceContainerHigh = SlapColors.SurfaceElevated,
+    inverseSurface = SlapColors.SurfaceElevated,
+    inverseOnSurface = SlapColors.InkPrimary,
+    inversePrimary = SlapColors.AcidLime,
     outline = SlapColors.Hairline,
-    outlineVariant = SlapColors.Hairline,
+    outlineVariant = SlapColors.BorderSubtle,
     error = SlapColors.SignalRed,
     onError = SlapColors.InkPrimary
 )

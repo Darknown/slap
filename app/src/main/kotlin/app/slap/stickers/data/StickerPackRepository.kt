@@ -7,11 +7,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.net.Uri
 import android.util.Log
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.toColorInt
 import app.slap.stickers.media.WhatsAppConstraints
+import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.model.PackType
 import app.slap.stickers.model.PacksIndex
+import app.slap.stickers.model.StaticEditDraft
 import app.slap.stickers.model.StickerItem
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.whatsapp.StickerContentProvider
@@ -26,6 +29,8 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 
 class StickerPackRepository(private val appContext: Context) {
@@ -47,6 +52,10 @@ class StickerPackRepository(private val appContext: Context) {
     fun packDir(packId: String): File = File(packsRootDir, packId).apply { mkdirs() }
 
     fun assetFile(packId: String, fileName: String): File = File(packDir(packId), fileName)
+
+    fun draftDir(packId: String): File = File(packDir(packId), DRAFTS_DIR_NAME).apply { mkdirs() }
+
+    fun draftFile(packId: String, fileName: String): File = File(draftDir(packId), fileName)
 
     fun getPackById(packId: String): StickerPack? = _packs.value.firstOrNull { it.id == packId }
 
@@ -82,7 +91,7 @@ class StickerPackRepository(private val appContext: Context) {
         )
         val updated = listOf(newPack) + _packs.value
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
         newPack
     }
 
@@ -107,7 +116,7 @@ class StickerPackRepository(private val appContext: Context) {
             }
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun updateTrayIconFromBitmap(packId: String, bitmap: Bitmap): Unit = mutex.withLock {
@@ -128,7 +137,7 @@ class StickerPackRepository(private val appContext: Context) {
             }
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun updateTrayIconFromSticker(packId: String, stickerId: String): Unit = mutex.withLock {
@@ -148,13 +157,14 @@ class StickerPackRepository(private val appContext: Context) {
         val updated = _packs.value.map { p ->
             if (p.id == packId) {
                 p.copy(
+                    trayImageFile = DEFAULT_TRAY_FILE,
                     imageDataVersion = p.imageDataVersion + 1,
                     updatedAtEpochMs = now
                 )
             } else p
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun saveSticker(
@@ -164,7 +174,11 @@ class StickerPackRepository(private val appContext: Context) {
         soundOpusFile: File?,
         soundDurationMs: Long,
         emojis: List<String> = listOf("\uD83D\uDD25"),
-        accessibilityText: String = "SLAP sticker"
+        accessibilityText: String = "SLAP sticker",
+        staticDraft: StaticEditDraft? = null,
+        draftSourcePng: File? = null,
+        draftMaskPng: File? = null,
+        audioFx: AudioFxPreset = AudioFxPreset.NORMAL
     ): StickerItem = mutex.withLock {
         val pack = _packs.value.firstOrNull { it.id == packId }
             ?: throw IllegalArgumentException("Pack not found: $packId")
@@ -190,28 +204,66 @@ class StickerPackRepository(private val appContext: Context) {
         }
 
         val resolvedId = existing?.id ?: "stk_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-        val suffix = System.currentTimeMillis().toString(36)
+        val suffix = uniqueFileSuffix()
         val imageFileName = "${resolvedId}_${suffix}.webp"
         val soundFileName = soundOpusFile?.let { "${resolvedId}_${suffix}.opus" }
 
         val destImage = assetFile(packId, imageFileName)
         val destSound = soundFileName?.let { assetFile(packId, it) }
 
-        withContext(Dispatchers.IO) {
-            webpFile.copyTo(destImage, overwrite = true)
+        val resolvedDraft: StaticEditDraft? = withContext(Dispatchers.IO) {
+            safeCopyFile(webpFile, destImage)
             if (soundOpusFile != null && destSound != null) {
-                soundOpusFile.copyTo(destSound, overwrite = true)
+                safeCopyFile(soundOpusFile, destSound)
             }
 
-            // Delete previous files on edit
-            if (existing != null) {
-                if (existing.imageFileName != imageFileName) {
-                    assetFile(packId, existing.imageFileName).delete()
-                }
-                existing.soundFileName?.let { oldSound ->
-                    if (oldSound != soundFileName) {
-                        assetFile(packId, oldSound).delete()
+            // Persist optional non-destructive static edit draft files in drafts/ (never exposed to WhatsApp)
+            val updatedDraft = if (staticDraft != null) {
+                val srcName = when {
+                    draftSourcePng != null && draftSourcePng.exists() -> {
+                        val name = "draft_${resolvedId}_${suffix}_src.png"
+                        safeCopyFile(draftSourcePng, draftFile(packId, name))
+                        name
                     }
+                    !staticDraft.sourceImageFileName.isNullOrBlank() &&
+                        draftFile(packId, staticDraft.sourceImageFileName).exists() -> {
+                        staticDraft.sourceImageFileName
+                    }
+                    else -> null
+                }
+                val maskName = when {
+                    draftMaskPng != null && draftMaskPng.exists() -> {
+                        val name = "draft_${resolvedId}_${suffix}_mask.png"
+                        safeCopyFile(draftMaskPng, draftFile(packId, name))
+                        name
+                    }
+                    !staticDraft.cutoutMaskFileName.isNullOrBlank() &&
+                        draftFile(packId, staticDraft.cutoutMaskFileName).exists() -> {
+                        staticDraft.cutoutMaskFileName
+                    }
+                    else -> null
+                }
+                staticDraft.copy(
+                    sourceImageFileName = srcName,
+                    cutoutMaskFileName = maskName
+                )
+            } else {
+                null
+            }
+
+            // Clean up previous asset and draft files on overwrite/edit
+            if (existing != null) {
+                safeDeleteIfDistinct(assetFile(packId, existing.imageFileName), destImage)
+                existing.soundFileName?.let { oldSound ->
+                    safeDeleteIfDistinct(assetFile(packId, oldSound), destSound)
+                }
+                existing.staticDraft?.sourceImageFileName?.let { oldDraftSrc ->
+                    val newDraftSrc = updatedDraft?.sourceImageFileName?.let { draftFile(packId, it) }
+                    safeDeleteIfDistinct(draftFile(packId, oldDraftSrc), newDraftSrc)
+                }
+                existing.staticDraft?.cutoutMaskFileName?.let { oldDraftMask ->
+                    val newDraftMask = updatedDraft?.cutoutMaskFileName?.let { draftFile(packId, it) }
+                    safeDeleteIfDistinct(draftFile(packId, oldDraftMask), newDraftMask)
                 }
             }
 
@@ -223,18 +275,28 @@ class StickerPackRepository(private val appContext: Context) {
                     decoded.recycle()
                 }
             }
+
+            updatedDraft
         }
+
+        val sanitizedEmojis = emojis
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(3)
+            .ifEmpty { listOf("\uD83D\uDD25") }
 
         val item = StickerItem(
             id = resolvedId,
             imageFileName = imageFileName,
-            emojis = emojis.ifEmpty { listOf("\uD83D\uDD25") }.take(3),
+            emojis = sanitizedEmojis,
             accessibilityText = accessibilityText.ifBlank { "SLAP sticker" },
             soundFileName = soundFileName,
             soundDurationMs = if (soundFileName != null) soundDurationMs else 0L,
             fileSizeBytes = destImage.length(),
             soundSizeBytes = destSound?.length() ?: 0L,
-            createdAtEpochMs = existing?.createdAtEpochMs ?: System.currentTimeMillis()
+            createdAtEpochMs = existing?.createdAtEpochMs ?: System.currentTimeMillis(),
+            staticDraft = resolvedDraft,
+            audioFx = if (soundFileName != null) audioFx else AudioFxPreset.NORMAL
         )
 
         val now = System.currentTimeMillis()
@@ -255,7 +317,7 @@ class StickerPackRepository(private val appContext: Context) {
             }
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
         item
     }
 
@@ -265,6 +327,8 @@ class StickerPackRepository(private val appContext: Context) {
         withContext(Dispatchers.IO) {
             assetFile(packId, target.imageFileName).delete()
             target.soundFileName?.let { assetFile(packId, it).delete() }
+            target.staticDraft?.sourceImageFileName?.let { draftFile(packId, it).delete() }
+            target.staticDraft?.cutoutMaskFileName?.let { draftFile(packId, it).delete() }
         }
         val remaining = pack.stickers.filterNot { it.id == stickerId }
         if (remaining.isNotEmpty() && pack.stickers.firstOrNull()?.id == stickerId) {
@@ -288,7 +352,7 @@ class StickerPackRepository(private val appContext: Context) {
             } else p
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun duplicateSticker(packId: String, stickerId: String): Unit = mutex.withLock {
@@ -296,29 +360,65 @@ class StickerPackRepository(private val appContext: Context) {
         if (pack.stickers.size >= WhatsAppConstraints.MAX_STICKERS_PER_PACK) return
         val source = pack.stickers.firstOrNull { it.id == stickerId } ?: return
 
+        val srcImg = assetFile(packId, source.imageFileName)
         val newId = "stk_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-        val suffix = System.currentTimeMillis().toString(36)
+        val suffix = uniqueFileSuffix()
         val newImageName = "${newId}_${suffix}.webp"
-        val newSoundName = source.soundFileName?.let { "${newId}_${suffix}.opus" }
 
-        withContext(Dispatchers.IO) {
-            val srcImg = assetFile(packId, source.imageFileName)
-            if (srcImg.exists()) {
-                srcImg.copyTo(assetFile(packId, newImageName), overwrite = true)
-            }
-            if (source.soundFileName != null && newSoundName != null) {
-                val srcSnd = assetFile(packId, source.soundFileName)
-                if (srcSnd.exists()) {
-                    srcSnd.copyTo(assetFile(packId, newSoundName), overwrite = true)
+        val duplicatedFiles = withContext(Dispatchers.IO) {
+            if (!srcImg.exists()) return@withContext null
+
+            safeCopyFile(srcImg, assetFile(packId, newImageName))
+
+            var copiedSoundName: String? = null
+            var copiedSoundSize = 0L
+            source.soundFileName?.let { oldSound ->
+                val srcSnd = assetFile(packId, oldSound)
+                if (srcSnd.exists() && WhatsAppConstraints.isValidSoundSize(srcSnd.length())) {
+                    val dstSoundName = "${newId}_${suffix}.opus"
+                    val dstSnd = assetFile(packId, dstSoundName)
+                    safeCopyFile(srcSnd, dstSnd)
+                    copiedSoundName = dstSoundName
+                    copiedSoundSize = dstSnd.length()
                 }
             }
-        }
 
+            val copiedDraft = source.staticDraft?.let { draft ->
+                val newDraftSrc = draft.sourceImageFileName?.let { oldSrc ->
+                    val f = draftFile(packId, oldSrc)
+                    if (f.exists()) {
+                        val name = "draft_${newId}_${suffix}_src.png"
+                        safeCopyFile(f, draftFile(packId, name))
+                        name
+                    } else null
+                }
+                val newDraftMask = draft.cutoutMaskFileName?.let { oldMask ->
+                    val f = draftFile(packId, oldMask)
+                    if (f.exists()) {
+                        val name = "draft_${newId}_${suffix}_mask.png"
+                        safeCopyFile(f, draftFile(packId, name))
+                        name
+                    } else null
+                }
+                draft.copy(
+                    sourceImageFileName = newDraftSrc,
+                    cutoutMaskFileName = newDraftMask
+                )
+            }
+
+            Triple(copiedSoundName, copiedSoundSize, copiedDraft)
+        } ?: return
+
+        val (copiedSoundName, copiedSoundSize, copiedDraft) = duplicatedFiles
         val copyItem = source.copy(
             id = newId,
             imageFileName = newImageName,
-            soundFileName = newSoundName,
-            createdAtEpochMs = System.currentTimeMillis()
+            soundFileName = copiedSoundName,
+            soundDurationMs = if (copiedSoundName != null) source.soundDurationMs else 0L,
+            soundSizeBytes = copiedSoundSize,
+            createdAtEpochMs = System.currentTimeMillis(),
+            staticDraft = copiedDraft,
+            audioFx = if (copiedSoundName != null) source.audioFx else AudioFxPreset.NORMAL
         )
         val now = System.currentTimeMillis()
         val updated = _packs.value.map { p ->
@@ -334,7 +434,7 @@ class StickerPackRepository(private val appContext: Context) {
             } else p
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun moveSticker(packId: String, stickerId: String, delta: Int): Unit = mutex.withLock {
@@ -359,7 +459,7 @@ class StickerPackRepository(private val appContext: Context) {
             } else p
         }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun deletePack(packId: String): Unit = mutex.withLock {
@@ -368,7 +468,7 @@ class StickerPackRepository(private val appContext: Context) {
         }
         val updated = _packs.value.filterNot { it.id == packId }
         persistLocked(updated)
-        notifyProviderChanged()
+        notifyProviderChanged(packId)
     }
 
     suspend fun markPackSynced(packId: String): Unit = mutex.withLock {
@@ -378,6 +478,86 @@ class StickerPackRepository(private val appContext: Context) {
             } else pack
         }
         persistLocked(updated)
+    }
+
+    /**
+     * Exports a portable `.zip` backup of [packId] to [outputStream].
+     */
+    suspend fun exportPackBackup(packId: String, outputStream: OutputStream) {
+        val pack = getPackById(packId) ?: throw IllegalArgumentException("Pack not found: $packId")
+        val dir = packDir(packId)
+        withContext(Dispatchers.IO) {
+            PackBackupManager.exportPackToStream(pack, dir, outputStream)
+        }
+    }
+
+    /**
+     * Imports a `.zip` pack backup from [inputStream], validating all assets and minting a fresh pack ID.
+     */
+    suspend fun importPackBackup(inputStream: InputStream): StickerPack {
+        return PackBackupManager.importPackFromStream(appContext, this, inputStream)
+    }
+
+    /**
+     * Persists a pre-validated pack from [stagingDir] under a freshly minted `packId` with
+     * `imageDataVersion = 1` and `syncedImageDataVersion = null`.
+     */
+    internal suspend fun importValidatedPack(
+        validatedPack: StickerPack,
+        stagingDir: File
+    ): StickerPack = mutex.withLock {
+        val newPackId = "pack_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val destDir = packDir(newPackId)
+        val now = System.currentTimeMillis()
+
+        val finalTrayFileName = withContext(Dispatchers.IO) {
+            for (sticker in validatedPack.stickers) {
+                val srcImg = File(stagingDir, sticker.imageFileName)
+                safeCopyFile(srcImg, File(destDir, sticker.imageFileName))
+                sticker.soundFileName?.let { sndName ->
+                    val srcSnd = File(stagingDir, sndName)
+                    if (srcSnd.exists()) {
+                        safeCopyFile(srcSnd, File(destDir, sndName))
+                    }
+                }
+            }
+
+            val stagedTray = File(stagingDir, validatedPack.trayImageFile)
+            val destTray = File(destDir, DEFAULT_TRAY_FILE)
+            if (stagedTray.exists() && stagedTray.isFile && WhatsAppConstraints.isValidTrayIconSize(stagedTray.length())) {
+                val decoded = BitmapFactory.decodeFile(stagedTray.absolutePath)
+                if (decoded != null) {
+                    writeTrayIconBitmap(destTray, decoded)
+                    decoded.recycle()
+                } else {
+                    safeCopyFile(stagedTray, destTray)
+                }
+            } else {
+                val firstStickerFile = validatedPack.stickers.firstOrNull()?.let { File(destDir, it.imageFileName) }
+                val decodedFirst = firstStickerFile?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                if (decodedFirst != null) {
+                    writeTrayIconBitmap(destTray, decodedFirst)
+                    decodedFirst.recycle()
+                } else {
+                    writeDefaultTrayIcon(destTray, validatedPack.name, validatedPack.type)
+                }
+            }
+            DEFAULT_TRAY_FILE
+        }
+
+        val importedPack = validatedPack.copy(
+            id = newPackId,
+            trayImageFile = finalTrayFileName,
+            imageDataVersion = 1,
+            syncedImageDataVersion = null,
+            createdAtEpochMs = now,
+            updatedAtEpochMs = now
+        )
+
+        val updated = listOf(importedPack) + _packs.value
+        persistLocked(updated)
+        notifyProviderChanged(newPackId)
+        importedPack
     }
 
     private suspend fun persistLocked(packsList: List<StickerPack>) {
@@ -393,18 +573,39 @@ class StickerPackRepository(private val appContext: Context) {
         _packs.value = packsList
     }
 
-    private fun notifyProviderChanged() {
+    private fun notifyProviderChanged(packId: String? = null) {
         try {
-            val uri = Uri.parse("content://${StickerContentProvider.authority(appContext)}/metadata")
-            appContext.contentResolver.notifyChange(uri, null)
+            val resolver = appContext.contentResolver
+            resolver.notifyChange(StickerContentProvider.metadataUri(appContext), null)
+            if (!packId.isNullOrBlank()) {
+                resolver.notifyChange(StickerContentProvider.stickersUri(appContext, packId), null)
+            }
         } catch (_: Exception) {
             // Safe no-op in tests or headless contexts
         }
     }
 
+    private fun uniqueFileSuffix(): String {
+        val randomTail = UUID.randomUUID().toString().replace("-", "").take(4)
+        return "${System.currentTimeMillis().toString(36)}_$randomTail"
+    }
+
+    private fun safeCopyFile(source: File, destination: File) {
+        if (source.canonicalPath == destination.canonicalPath) return
+        destination.parentFile?.mkdirs()
+        source.copyTo(destination, overwrite = true)
+    }
+
+    private fun safeDeleteIfDistinct(candidate: File, keep: File?) {
+        if (!candidate.exists()) return
+        if (keep != null && candidate.canonicalPath == keep.canonicalPath) return
+        candidate.delete()
+    }
+
     companion object {
         private const val TAG = "StickerPackRepository"
         const val PACKS_DIR_NAME = "packs"
+        const val DRAFTS_DIR_NAME = "drafts"
         const val INDEX_FILE_NAME = "packs_index.json"
         const val DEFAULT_TRAY_FILE = "tray.png"
 
@@ -426,9 +627,13 @@ class StickerPackRepository(private val appContext: Context) {
             }
         }
 
+        /**
+         * Renders and writes a strict 96x96 PNG tray icon <= 50 KB.
+         * Never writes WebP bytes into `tray.png`.
+         */
         fun writeTrayIconBitmap(destFile: File, source: Bitmap) {
             val size = WhatsAppConstraints.TRAY_ICON_DIMENSION_PX
-            val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val out = createBitmap(size, size)
             val canvas = Canvas(out)
             canvas.drawColor(Color.TRANSPARENT)
 
@@ -441,40 +646,73 @@ class StickerPackRepository(private val appContext: Context) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             canvas.drawBitmap(source, null, RectF(left, top, left + scaledW, top + scaledH), paint)
 
-            val pngBytes = ByteArrayOutputStream().use { baos ->
-                out.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            try {
+                var pngBytes = compressPng(out)
+                if (pngBytes.size > WhatsAppConstraints.MAX_TRAY_ICON_BYTES) {
+                    // Quantize RGBA channels (4-bit then 3-bit) to keep valid transparent 96x96 PNG <= 50 KB
+                    val masks = intArrayOf(0xF0, 0xE0)
+                    for (mask in masks) {
+                        val quantized = quantizeBitmapChannels(out, mask)
+                        try {
+                            pngBytes = compressPng(quantized)
+                        } finally {
+                            quantized.recycle()
+                        }
+                        if (pngBytes.size <= WhatsAppConstraints.MAX_TRAY_ICON_BYTES) break
+                    }
+                }
+                if (pngBytes.size > WhatsAppConstraints.MAX_TRAY_ICON_BYTES) {
+                    val rgb565 = createBitmap(size, size, Bitmap.Config.RGB_565)
+                    try {
+                        val c = Canvas(rgb565)
+                        c.drawColor("#141418".toColorInt())
+                        c.drawBitmap(out, 0f, 0f, paint)
+                        pngBytes = compressPng(rgb565)
+                    } finally {
+                        rgb565.recycle()
+                    }
+                }
+                destFile.parentFile?.mkdirs()
+                FileOutputStream(destFile).use { it.write(pngBytes) }
+            } finally {
+                out.recycle()
+            }
+        }
+
+        private fun compressPng(bitmap: Bitmap): ByteArray =
+            ByteArrayOutputStream().use { baos ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
                 baos.toByteArray()
             }
 
-            if (pngBytes.size <= WhatsAppConstraints.MAX_TRAY_ICON_BYTES) {
-                FileOutputStream(destFile).use { it.write(pngBytes) }
-            } else {
-                // Step down to WebP if PNG ever exceeds 50 KB
-                var quality = 90
-                var compressed: ByteArray
-                do {
-                    compressed = ByteArrayOutputStream().use { baos ->
-                        @Suppress("DEPRECATION")
-                        out.compress(Bitmap.CompressFormat.WEBP, quality, baos)
-                        baos.toByteArray()
-                    }
-                    quality -= 10
-                } while (compressed.size > WhatsAppConstraints.MAX_TRAY_ICON_BYTES && quality >= 30)
-                FileOutputStream(destFile).use { it.write(compressed) }
+        private fun quantizeBitmapChannels(source: Bitmap, mask: Int): Bitmap {
+            val w = source.width
+            val h = source.height
+            val pixels = IntArray(w * h)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                val a = (p ushr 24) and 0xFF
+                val r = (p ushr 16) and mask
+                val g = (p ushr 8) and mask
+                val b = p and mask
+                pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
             }
-            out.recycle()
+            return createBitmap(w, h).apply {
+                setPixels(pixels, 0, w, 0, 0, w, h)
+            }
         }
 
         fun writeDefaultTrayIcon(destFile: File, packName: String, type: PackType) {
             val size = WhatsAppConstraints.TRAY_ICON_DIMENSION_PX
-            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val bitmap = createBitmap(size, size)
             val canvas = Canvas(bitmap)
 
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#141418")
+                color = "#141418".toColorInt()
             }
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (type == PackType.ANIMATED) Color.parseColor("#CCFF00") else Color.parseColor("#F5F5F7")
+                color = if (type == PackType.ANIMATED) "#CCFF00".toColorInt() else "#F5F5F7".toColorInt()
                 style = Paint.Style.STROKE
                 strokeWidth = 5f
             }
@@ -484,7 +722,7 @@ class StickerPackRepository(private val appContext: Context) {
 
             val initial = packName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "S"
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#CCFF00")
+                color = "#CCFF00".toColorInt()
                 textSize = 44f
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
@@ -492,6 +730,7 @@ class StickerPackRepository(private val appContext: Context) {
             val yPos = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
             canvas.drawText(initial, size / 2f, yPos, textPaint)
 
+            destFile.parentFile?.mkdirs()
             FileOutputStream(destFile).use { fos ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }

@@ -3,7 +3,10 @@ package app.slap.stickers.ui.studio
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.slap.stickers.SlapApplication
@@ -13,14 +16,20 @@ import app.slap.stickers.media.AudioRecorderController
 import app.slap.stickers.media.BrushStroke
 import app.slap.stickers.media.CutoutResult
 import app.slap.stickers.media.MediaEncoder
+import app.slap.stickers.media.StartRecordingResult
 import app.slap.stickers.media.StickerCanvasRenderer
 import app.slap.stickers.media.SubjectCutoutEngine
 import app.slap.stickers.media.WhatsAppConstraints
+import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.model.CanvasBackgroundMode
+import app.slap.stickers.model.CutoutMode
+import app.slap.stickers.model.StaticEditDraft
 import app.slap.stickers.model.TextOverlayState
 import app.slap.stickers.model.TextOverlayStyle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,7 +39,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import kotlin.math.max
-import kotlin.math.min
 
 enum class StaticBrushTool {
     NONE,
@@ -50,7 +58,7 @@ data class StaticStudioUiState(
     val editingStickerId: String? = null,
     val sourceBitmap: Bitmap? = null,
     val cutoutMask: Bitmap? = null,
-    val isCutoutEnabled: Boolean = false,
+    val cutoutMode: CutoutMode = CutoutMode.ORIGINAL,
     val isRunningCutout: Boolean = false,
     val brushTool: StaticBrushTool = StaticBrushTool.NONE,
     val brushRadiusNormalized: Float = 0.055f,
@@ -61,16 +69,23 @@ data class StaticStudioUiState(
     val outlineColorArgb: Int = 0xFFFFFFFF.toInt(),
     val textOverlays: List<TextOverlayState> = emptyList(),
     val selectedTextId: String? = null,
+    val emojis: List<String> = listOf("🔥"),
     val canvasBackground: CanvasBackgroundMode = CanvasBackgroundMode.WHATSAPP_DARK,
     val activeTab: StaticStudioTab = StaticStudioTab.CUTOUT,
     val renderedPreview: Bitmap? = null,
-    // Sound state
+    // Sound state + eager Opus mastering
     val audioSourceFile: File? = null,
     val audioLabel: String? = null,
     val audioDurationMs: Long = 0L,
     val audioTrimStartMs: Long = 0L,
     val audioTrimEndMs: Long = 0L,
     val audioPeaks: List<Float> = emptyList(),
+    val audioFx: AudioFxPreset = AudioFxPreset.NORMAL,
+    val masteredOpusFile: File? = null,
+    val masteredOpusSizeBytes: Long = 0L,
+    val masteredOpusDurationMs: Long = 0L,
+    val isMasteringAudio: Boolean = false,
+    val audioModified: Boolean = false,
     val isRecording: Boolean = false,
     val recordingElapsedMs: Long = 0L,
     val liveRecordingPeaks: List<Float> = emptyList(),
@@ -90,6 +105,9 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     val uiState: StateFlow<StaticStudioUiState> = _uiState.asStateFlow()
 
     private var renderJob: Job? = null
+    private var cutoutJob: Job? = null
+    private var masterAudioJob: Job? = null
+    private var existingPersistedAudioFile: File? = null
 
     init {
         viewModelScope.launch {
@@ -117,6 +135,24 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 _uiState.update { it.copy(liveRecordingPeaks = peaks) }
             }
         }
+        viewModelScope.launch {
+            audioRecorder.lastStopTooShort.collect { tooShort ->
+                if (tooShort) {
+                    _uiState.update {
+                        it.copy(statusMessage = "Recording too short — tap Record, speak, then tap Stop.")
+                    }
+                    audioRecorder.clearLastStopError()
+                }
+            }
+        }
+        viewModelScope.launch {
+            audioRecorder.lastStopError.collect { err ->
+                if (!err.isNullOrBlank()) {
+                    _uiState.update { it.copy(statusMessage = err) }
+                    audioRecorder.clearLastStopError()
+                }
+            }
+        }
     }
 
     fun initialize(packId: String, stickerId: String?) {
@@ -131,28 +167,80 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             if (existing != null) {
                 viewModelScope.launch(Dispatchers.IO) {
                     try {
+                        val draft = existing.staticDraft
+                        val draftSourceFile = draft?.sourceImageFileName
+                            ?.let { repository.draftFile(packId, it) }
+                            ?.takeIf { it.exists() }
+                        val draftMaskFile = draft?.cutoutMaskFileName
+                            ?.let { repository.draftFile(packId, it) }
+                            ?.takeIf { it.exists() }
                         val imgFile = repository.assetFile(packId, existing.imageFileName)
-                        val decoded = if (imgFile.exists()) BitmapFactory.decodeFile(imgFile.absolutePath) else null
-                        val soundFile = existing.soundFileName?.let { repository.assetFile(packId, it) }?.takeIf { it.exists() }
+
+                        val decodedSource = when {
+                            draftSourceFile != null -> BitmapFactory.decodeFile(draftSourceFile.absolutePath)
+                            imgFile.exists() -> BitmapFactory.decodeFile(imgFile.absolutePath)
+                            else -> null
+                        }
+                        val decodedMask = draftMaskFile?.let { BitmapFactory.decodeFile(it.absolutePath) }
+
+                        val soundFile = existing.soundFileName
+                            ?.let { repository.assetFile(packId, it) }
+                            ?.takeIf { it.exists() }
+                        existingPersistedAudioFile = soundFile
+
                         val peaks = if (soundFile != null) {
                             MediaEncoder.extractWaveformPeaks(getApplication(), soundFile)
                         } else emptyList()
-                        val soundDur = existing.soundDurationMs.takeIf { it > 0L } ?: 3_000L
+
+                        val soundDur = if (soundFile != null) {
+                            existing.soundDurationMs.takeIf { it > 0L }
+                                ?: MediaEncoder.probeMediaInfo(soundFile).durationMs
+                                    .coerceIn(300L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+                        } else 0L
+
+                        val soundSize = if (soundFile != null) {
+                            existing.soundSizeBytes.takeIf { it > 0L } ?: soundFile.length()
+                        } else 0L
+
+                        val restoredEmojis = existing.emojis.filter { it.isNotBlank() }.take(3).ifEmpty { listOf("🔥") }
+
+                        val restoredCutoutMode = if (draft != null && draftSourceFile != null) {
+                            if (draft.cutoutMode == CutoutMode.SMART_AI && decodedMask == null) {
+                                CutoutMode.ORIGINAL
+                            } else {
+                                draft.cutoutMode
+                            }
+                        } else {
+                            CutoutMode.ORIGINAL
+                        }
 
                         _uiState.update {
                             it.copy(
-                                sourceBitmap = decoded,
-                                outlineWidthPx = 0f,
+                                sourceBitmap = decodedSource,
+                                cutoutMask = decodedMask,
+                                cutoutMode = restoredCutoutMode,
+                                outlineWidthPx = if (draft != null && draftSourceFile != null) draft.outlineWidthPx else 0f,
+                                outlineColorArgb = draft?.outlineColorArgb ?: 0xFFFFFFFF.toInt(),
+                                textOverlays = if (draft != null && draftSourceFile != null) draft.textOverlays else emptyList(),
+                                selectedTextId = if (draft != null && draftSourceFile != null) draft.textOverlays.lastOrNull()?.id else null,
+                                emojis = restoredEmojis,
                                 audioSourceFile = soundFile,
-                                audioLabel = if (soundFile != null) "Attached Opus" else null,
-                                audioDurationMs = if (soundFile != null) soundDur else 0L,
+                                audioLabel = if (soundFile != null) "Attached Sound" else null,
+                                audioDurationMs = soundDur,
                                 audioTrimStartMs = 0L,
-                                audioTrimEndMs = if (soundFile != null) soundDur else 0L,
-                                audioPeaks = peaks
+                                audioTrimEndMs = soundDur,
+                                audioPeaks = peaks,
+                                audioFx = existing.audioFx,
+                                masteredOpusFile = soundFile,
+                                masteredOpusSizeBytes = soundSize,
+                                masteredOpusDurationMs = soundDur,
+                                isMasteringAudio = false,
+                                audioModified = false
                             )
                         }
-                        schedulePreviewRender()
+                        schedulePreviewRender(debounceMs = 0L)
                     } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
                         _uiState.update { it.copy(statusMessage = "Could not open sticker: ${t.localizedMessage}") }
                     }
                 }
@@ -161,6 +249,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun loadImageFromUri(uri: Uri) {
+        cutoutJob?.cancel()
+        cutoutJob = null
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val decoded = decodeSampledBitmap(uri, 1024)
@@ -172,7 +262,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                     it.copy(
                         sourceBitmap = decoded,
                         cutoutMask = null,
-                        isCutoutEnabled = false,
+                        cutoutMode = CutoutMode.ORIGINAL,
+                        isRunningCutout = false,
                         brushStrokes = emptyList(),
                         redoStrokes = emptyList(),
                         activeStroke = null,
@@ -180,15 +271,34 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                         statusMessage = null
                     )
                 }
-                schedulePreviewRender()
+                schedulePreviewRender(debounceMs = 0L)
             } catch (t: Throwable) {
-                _uiState.update { it.copy(statusMessage = "Could not load photo: ${t.localizedMessage ?: t.javaClass.simpleName}") }
+                if (t is CancellationException) throw t
+                _uiState.update {
+                    it.copy(statusMessage = "Could not load photo: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                }
             }
         }
     }
 
     private fun decodeSampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
         val resolver = getApplication<Application>().contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(resolver, uri)
+            return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val longest = max(w, h)
+                if (longest > maxDim) {
+                    val scale = maxDim.toFloat() / longest.toFloat()
+                    decoder.setTargetSize(
+                        (w * scale).toInt().coerceAtLeast(1),
+                        (h * scale).toInt().coerceAtLeast(1)
+                    )
+                }
+            }
+        }
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         val maxSide = max(opts.outWidth, opts.outHeight).coerceAtLeast(1)
@@ -216,48 +326,73 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun toggleSmartCutout() {
+    fun setEmojis(emojis: List<String>) {
+        val clean = emojis.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3).ifEmpty { listOf("🔥") }
+        _uiState.update { it.copy(emojis = clean) }
+    }
+
+    fun selectCutoutMode(mode: CutoutMode) {
         val current = _uiState.value
         val source = current.sourceBitmap ?: return
 
-        if (current.isCutoutEnabled) {
-            _uiState.update { it.copy(isCutoutEnabled = false) }
-            schedulePreviewRender()
+        if (mode != CutoutMode.SMART_AI) {
+            cutoutJob?.cancel()
+            cutoutJob = null
+            _uiState.update { it.copy(cutoutMode = mode, isRunningCutout = false) }
+            schedulePreviewRender(debounceMs = 0L)
+            return
+        }
+
+        if (current.cutoutMode == CutoutMode.SMART_AI && current.cutoutMask != null) {
             return
         }
 
         if (current.cutoutMask != null) {
-            _uiState.update { it.copy(isCutoutEnabled = true) }
-            schedulePreviewRender()
+            _uiState.update { it.copy(cutoutMode = CutoutMode.SMART_AI) }
+            schedulePreviewRender(debounceMs = 0L)
             return
         }
 
-        viewModelScope.launch {
+        if (current.isRunningCutout) return
+
+        cutoutJob?.cancel()
+        cutoutJob = viewModelScope.launch {
             _uiState.update { it.copy(isRunningCutout = true, statusMessage = null) }
-            when (val result = SubjectCutoutEngine.extractForegroundMask(source)) {
-                is CutoutResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            cutoutMask = result.alphaMask,
-                            isCutoutEnabled = true,
-                            isRunningCutout = false
-                        )
+            try {
+                when (val result = SubjectCutoutEngine.extractForegroundMask(source)) {
+                    is CutoutResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                cutoutMask = result.alphaMask,
+                                cutoutMode = CutoutMode.SMART_AI,
+                                isRunningCutout = false
+                            )
+                        }
+                        schedulePreviewRender(debounceMs = 0L)
                     }
-                    schedulePreviewRender()
+                    is CutoutResult.Failure -> {
+                        _uiState.update {
+                            it.copy(
+                                isRunningCutout = false,
+                                statusMessage = result.message
+                            )
+                        }
+                    }
                 }
-                is CutoutResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isRunningCutout = false,
-                            statusMessage = result.message
-                        )
-                    }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                _uiState.update {
+                    it.copy(
+                        isRunningCutout = false,
+                        statusMessage = t.localizedMessage ?: "Smart Cutout failed."
+                    )
                 }
             }
         }
     }
 
     fun setBrushTool(tool: StaticBrushTool) {
+        if (_uiState.value.sourceBitmap == null) return
         _uiState.update { it.copy(brushTool = if (it.brushTool == tool) StaticBrushTool.NONE else tool) }
     }
 
@@ -274,14 +409,14 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             isErase = tool == StaticBrushTool.ERASE
         )
         _uiState.update { it.copy(activeStroke = stroke) }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun appendBrushPoint(normX: Float, normY: Float) {
         val current = _uiState.value.activeStroke ?: return
         val updated = current.copy(points = current.points + (normX.coerceIn(0f, 1f) to normY.coerceIn(0f, 1f)))
         _uiState.update { it.copy(activeStroke = updated) }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 50L)
     }
 
     fun commitBrushStroke() {
@@ -293,7 +428,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 activeStroke = null
             )
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun undoStroke() {
@@ -305,7 +440,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 redoStrokes = it.redoStrokes + strokes.last()
             )
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun redoStroke() {
@@ -317,17 +452,17 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 redoStrokes = redo.dropLast(1)
             )
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun setOutlineWidth(widthPx: Float) {
         _uiState.update { it.copy(outlineWidthPx = widthPx.coerceIn(0f, 24f)) }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 50L)
     }
 
     fun setOutlineColor(argb: Int) {
         _uiState.update { it.copy(outlineColorArgb = argb) }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun addOrUpdateTextOverlay(text: String, style: TextOverlayStyle, textColorArgb: Int, strokeColorArgb: Int) {
@@ -373,7 +508,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 50L)
     }
 
     fun transformSelectedText(panXFraction: Float, panYFraction: Float, zoomChange: Float, rotationDelta: Float) {
@@ -393,7 +528,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 }
             )
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 50L)
     }
 
     fun removeSelectedTextOverlay() {
@@ -405,35 +540,78 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 selectedTextId = remaining.lastOrNull()?.id
             )
         }
-        schedulePreviewRender()
+        schedulePreviewRender(debounceMs = 0L)
     }
 
-    // --- Sound Strip Controls ---
+    // --- Sound Strip Controls + Eager Opus Mastering ---
 
     fun importAudioFromUri(uri: Uri) {
         viewModelScope.launch {
             try {
                 audioPlayer.stop()
+                val label = resolveAudioDisplayName(uri)
                 val localFile = MediaEncoder.copyUriToTempFile(getApplication(), uri, "imp_audio", "m4a")
                 val info = MediaEncoder.probeMediaInfo(localFile)
+                if (!info.hasAudio || info.durationMs <= 0L) {
+                    localFile.delete()
+                    _uiState.update {
+                        it.copy(statusMessage = "Selected file has no valid audio track.")
+                    }
+                    return@launch
+                }
                 val peaks = MediaEncoder.extractWaveformPeaks(getApplication(), localFile)
                 val dur = info.durationMs.coerceAtLeast(300L)
+                val (startMs, endMs) = WhatsAppConstraints.clampAudioTrimWindow(
+                    startMs = 0L,
+                    endMs = dur,
+                    totalDurationMs = dur,
+                    maxWindowMs = WhatsAppConstraints.MAX_SOUND_DURATION_MS
+                )
                 _uiState.update {
                     it.copy(
                         audioSourceFile = localFile,
-                        audioLabel = "Imported Audio",
+                        audioLabel = label,
                         audioDurationMs = dur,
-                        audioTrimStartMs = 0L,
-                        audioTrimEndMs = min(dur, WhatsAppConstraints.MAX_SOUND_DURATION_MS),
+                        audioTrimStartMs = startMs,
+                        audioTrimEndMs = endMs,
                         audioPeaks = peaks,
+                        audioModified = true,
                         statusMessage = null
                     )
                 }
+                scheduleAudioMaster(debounceMs = 0L)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 _uiState.update {
                     it.copy(statusMessage = "Failed to import audio: ${t.localizedMessage ?: t.javaClass.simpleName}")
                 }
             }
+        }
+    }
+
+    private fun resolveAudioDisplayName(uri: Uri): String {
+        return try {
+            val cursor = getApplication<Application>().contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )
+            cursor?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val raw = c.getString(idx)?.trim()
+                        if (!raw.isNullOrBlank()) {
+                            return raw.take(24)
+                        }
+                    }
+                }
+            }
+            "Imported Audio"
+        } catch (_: Throwable) {
+            "Imported Audio"
         }
     }
 
@@ -448,8 +626,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
         ) {
-            app.slap.stickers.media.StartRecordingResult.Started -> Unit
-            is app.slap.stickers.media.StartRecordingResult.Failed -> {
+            StartRecordingResult.Started -> Unit
+            is StartRecordingResult.Failed -> {
                 _uiState.update { it.copy(statusMessage = result.reason) }
             }
         }
@@ -465,41 +643,138 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update {
             it.copy(
                 audioSourceFile = file,
-                audioLabel = "Voice Recording",
+                audioLabel = "Voice Clip",
                 audioDurationMs = safeDur,
                 audioTrimStartMs = 0L,
                 audioTrimEndMs = safeDur,
                 audioPeaks = peaks,
+                audioModified = true,
                 statusMessage = null
             )
         }
+        scheduleAudioMaster(debounceMs = 0L)
     }
 
     fun updateAudioTrim(startMs: Long, endMs: Long) {
-        val maxDur = _uiState.value.audioDurationMs.coerceAtLeast(100L)
-        val safeStart = startMs.coerceIn(0L, maxDur)
-        val safeEnd = endMs.coerceIn(safeStart, maxDur)
+        val state = _uiState.value
+        val maxDur = state.audioDurationMs.coerceAtLeast(100L)
+        val (safeStart, safeEnd) = WhatsAppConstraints.clampAudioTrimWindow(
+            startMs = startMs,
+            endMs = endMs,
+            totalDurationMs = maxDur,
+            maxWindowMs = WhatsAppConstraints.MAX_SOUND_DURATION_MS
+        )
+        if (safeStart == state.audioTrimStartMs && safeEnd == state.audioTrimEndMs) return
         _uiState.update {
             it.copy(
                 audioTrimStartMs = safeStart,
-                audioTrimEndMs = safeEnd
+                audioTrimEndMs = safeEnd,
+                audioModified = true
             )
+        }
+        scheduleAudioMaster(debounceMs = 120L)
+    }
+
+    fun selectAudioFx(fx: AudioFxPreset) {
+        val current = _uiState.value
+        if (current.audioFx == fx) return
+        _uiState.update { it.copy(audioFx = fx, audioModified = true) }
+        if (current.audioSourceFile != null) {
+            scheduleAudioMaster(debounceMs = 0L)
+        }
+    }
+
+    private fun scheduleAudioMaster(debounceMs: Long) {
+        masterAudioJob?.cancel()
+        val snapshot = _uiState.value
+        val rawFile = snapshot.audioSourceFile ?: return
+        if (!rawFile.exists()) return
+
+        audioPlayer.stop()
+        masterAudioJob = viewModelScope.launch {
+            _uiState.update { it.copy(isMasteringAudio = true) }
+            try {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                val s = _uiState.value
+                val src = s.audioSourceFile ?: return@launch
+                if (!src.exists()) return@launch
+                val clipDur = (s.audioTrimEndMs - s.audioTrimStartMs)
+                    .coerceIn(250L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+                val workDir = MediaEncoder.workDir(getApplication())
+                val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+                val outOpus = File(workDir, "static_master_${System.currentTimeMillis()}_$nonce.opus")
+
+                val result = MediaEncoder.encodeSoundToOpus(
+                    inputFile = src,
+                    outputFile = outOpus,
+                    startMs = s.audioTrimStartMs,
+                    durationMs = clipDur,
+                    fxPreset = s.audioFx
+                )
+
+                val previousMaster = _uiState.value.masteredOpusFile
+                _uiState.update {
+                    it.copy(
+                        masteredOpusFile = result.outputFile,
+                        masteredOpusSizeBytes = result.sizeBytes,
+                        masteredOpusDurationMs = result.durationMs,
+                        isMasteringAudio = false
+                    )
+                }
+                deleteTempMasterIfNotPersisted(previousMaster, keep = result.outputFile)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                _uiState.update {
+                    it.copy(
+                        isMasteringAudio = false,
+                        statusMessage = "Audio mastering failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun deleteTempMasterIfNotPersisted(file: File?, keep: File? = null) {
+        if (file == null || file == keep) return
+        if (existingPersistedAudioFile != null && file.absolutePath == existingPersistedAudioFile?.absolutePath) return
+        try {
+            file.delete()
+        } catch (_: Throwable) {
         }
     }
 
     fun toggleAudioPreview() {
         val state = _uiState.value
-        val file = state.audioSourceFile ?: return
-        audioPlayer.playFile(
-            key = "static_sound_preview",
-            file = file,
+        val mastered = state.masteredOpusFile
+        if (mastered != null && mastered.exists() && !state.isMasteringAudio) {
+            audioPlayer.togglePlayPause(
+                key = "static_sound_preview_${mastered.name}",
+                file = mastered,
+                startMs = 0L,
+                endMs = null
+            )
+            return
+        }
+        val raw = state.audioSourceFile ?: return
+        audioPlayer.togglePlayPause(
+            key = "static_sound_preview_raw",
+            file = raw,
             startMs = state.audioTrimStartMs,
             endMs = state.audioTrimEndMs.takeIf { it > state.audioTrimStartMs }
         )
     }
 
-    fun clearAudio() {
+    fun stopAudioPreview() {
         audioPlayer.stop()
+    }
+
+    fun clearAudio() {
+        masterAudioJob?.cancel()
+        masterAudioJob = null
+        audioPlayer.stop()
+        deleteTempMasterIfNotPersisted(_uiState.value.masteredOpusFile)
         _uiState.update {
             it.copy(
                 audioSourceFile = null,
@@ -507,7 +782,13 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 audioDurationMs = 0L,
                 audioTrimStartMs = 0L,
                 audioTrimEndMs = 0L,
-                audioPeaks = emptyList()
+                audioPeaks = emptyList(),
+                audioFx = AudioFxPreset.NORMAL,
+                masteredOpusFile = null,
+                masteredOpusSizeBytes = 0L,
+                masteredOpusDurationMs = 0L,
+                isMasteringAudio = false,
+                audioModified = true
             )
         }
     }
@@ -520,101 +801,164 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update { it.copy(statusMessage = null) }
     }
 
-    private fun schedulePreviewRender() {
+    private fun schedulePreviewRender(debounceMs: Long = 50L) {
         renderJob?.cancel()
         renderJob = viewModelScope.launch {
             try {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
                 val s = _uiState.value
                 val source = s.sourceBitmap ?: return@launch
                 val allStrokes = if (s.activeStroke != null) s.brushStrokes + s.activeStroke else s.brushStrokes
                 val bitmap = withContext(Dispatchers.Default) {
                     StickerCanvasRenderer.renderStaticSticker(
                         source = source,
-                        cutoutMask = if (s.isCutoutEnabled) s.cutoutMask else null,
+                        cutoutMask = if (s.cutoutMode == CutoutMode.SMART_AI) s.cutoutMask else null,
                         brushStrokes = allStrokes,
                         outlineWidthPx = s.outlineWidthPx,
                         outlineColorArgb = s.outlineColorArgb,
                         textOverlays = s.textOverlays,
-                        outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX
+                        outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX,
+                        useCutout = s.cutoutMode != CutoutMode.ORIGINAL,
+                        cutoutMode = s.cutoutMode
                     )
                 }
                 _uiState.update { it.copy(renderedPreview = bitmap) }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 _uiState.update { it.copy(statusMessage = "Preview render failed: ${t.localizedMessage}") }
             }
         }
     }
 
     fun saveSticker(onSaved: () -> Unit) {
-        val state = _uiState.value
-        val source = state.sourceBitmap
-        if (source == null || state.isSaving) return
+        val initial = _uiState.value
+        val source = initial.sourceBitmap
+        if (source == null || initial.isSaving) return
 
         viewModelScope.launch {
+            if (_uiState.value.isRecording) {
+                stopVoiceRecording()
+            }
             audioPlayer.stop()
             _uiState.update { it.copy(isSaving = true, statusMessage = null) }
+
+            val workDir = MediaEncoder.workDir(getApplication())
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+            val tempWebp = File(workDir, "static_${System.currentTimeMillis()}_$nonce.webp")
+            var tempOpus: File? = null
+            var tempDraftSrc: File? = null
+            var tempDraftMask: File? = null
+
             try {
+                // Wait for any in-flight eager audio mastering so we reuse the exact mastered .opus
+                if (masterAudioJob?.isActive == true) {
+                    masterAudioJob?.join()
+                }
+                val state = _uiState.value
+
                 val finalBitmap = withContext(Dispatchers.Default) {
                     StickerCanvasRenderer.renderStaticSticker(
                         source = source,
-                        cutoutMask = if (state.isCutoutEnabled) state.cutoutMask else null,
+                        cutoutMask = if (state.cutoutMode == CutoutMode.SMART_AI) state.cutoutMask else null,
                         brushStrokes = state.brushStrokes,
                         outlineWidthPx = state.outlineWidthPx,
                         outlineColorArgb = state.outlineColorArgb,
                         textOverlays = state.textOverlays,
-                        outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX
+                        outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX,
+                        useCutout = state.cutoutMode != CutoutMode.ORIGINAL,
+                        cutoutMode = state.cutoutMode
                     )
                 }
 
-                val workDir = MediaEncoder.workDir(getApplication())
-                val tempWebp = File(workDir, "static_${System.currentTimeMillis()}.webp")
-                MediaEncoder.encodeStaticStickerWebp(finalBitmap, tempWebp)
-                finalBitmap.recycle()
+                try {
+                    MediaEncoder.encodeStaticStickerWebp(finalBitmap, tempWebp)
+                } finally {
+                    finalBitmap.recycle()
+                }
 
-                var opusFile: File? = null
+                var opusFileToSave: File? = null
                 var opusDurationMs = 0L
                 val rawAudio = state.audioSourceFile
                 if (rawAudio != null && rawAudio.exists()) {
-                    val tempOpus = File(workDir, "sound_${System.currentTimeMillis()}.opus")
-                    val clipDur = (state.audioTrimEndMs - state.audioTrimStartMs)
-                        .takeIf { it > 200L }
-                        ?: state.audioDurationMs.coerceIn(300L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
-                    val encodedSound = MediaEncoder.encodeSoundToOpus(
-                        inputFile = rawAudio,
-                        outputFile = tempOpus,
-                        startMs = state.audioTrimStartMs,
-                        durationMs = clipDur
-                    )
-                    opusFile = encodedSound.outputFile
-                    opusDurationMs = encodedSound.durationMs
+                    val existingMaster = state.masteredOpusFile
+                    if (existingMaster != null && existingMaster.exists() && existingMaster.length() > 0L) {
+                        opusFileToSave = existingMaster
+                        opusDurationMs = state.masteredOpusDurationMs.takeIf { it > 0L }
+                            ?: (state.audioTrimEndMs - state.audioTrimStartMs)
+                                .coerceIn(250L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+                    } else {
+                        tempOpus = File(workDir, "sound_${System.currentTimeMillis()}_$nonce.opus")
+                        val clipDur = (state.audioTrimEndMs - state.audioTrimStartMs)
+                            .takeIf { it > 200L }
+                            ?: state.audioDurationMs.coerceIn(300L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+                        val encodedSound = MediaEncoder.encodeSoundToOpus(
+                            inputFile = rawAudio,
+                            outputFile = tempOpus,
+                            startMs = state.audioTrimStartMs,
+                            durationMs = clipDur,
+                            fxPreset = state.audioFx
+                        )
+                        opusFileToSave = encodedSound.outputFile
+                        opusDurationMs = encodedSound.durationMs
+                    }
                 }
+
+                // Save non-destructive draft PNGs for clean future re-editing (private drafts/ dir, excluded from WhatsApp)
+                tempDraftSrc = File(workDir, "draft_src_${System.currentTimeMillis()}_$nonce.png")
+                MediaEncoder.saveBitmapAsPng(source, tempDraftSrc)
+                val maskBmp = state.cutoutMask
+                if (maskBmp != null) {
+                    tempDraftMask = File(workDir, "draft_mask_${System.currentTimeMillis()}_$nonce.png")
+                    MediaEncoder.saveBitmapAsPng(maskBmp, tempDraftMask)
+                }
+
+                val staticDraft = StaticEditDraft(
+                    cutoutMode = state.cutoutMode,
+                    outlineWidthPx = state.outlineWidthPx,
+                    outlineColorArgb = state.outlineColorArgb,
+                    textOverlays = state.textOverlays
+                )
 
                 repository.saveSticker(
                     packId = state.packId,
                     stickerId = state.editingStickerId,
                     webpFile = tempWebp,
-                    soundOpusFile = opusFile,
-                    soundDurationMs = opusDurationMs
+                    soundOpusFile = opusFileToSave,
+                    soundDurationMs = opusDurationMs,
+                    emojis = state.emojis,
+                    staticDraft = staticDraft,
+                    draftSourcePng = tempDraftSrc,
+                    draftMaskPng = tempDraftMask,
+                    audioFx = state.audioFx
                 )
-
-                tempWebp.delete()
-                opusFile?.delete()
 
                 _uiState.update { it.copy(isSaving = false) }
                 onSaved()
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 _uiState.update {
                     it.copy(
                         isSaving = false,
                         statusMessage = t.localizedMessage ?: "Failed to save sticker (${t.javaClass.simpleName})."
                     )
                 }
+            } finally {
+                tempWebp.delete()
+                tempOpus?.delete()
+                tempDraftSrc?.delete()
+                tempDraftMask?.delete()
             }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        masterAudioJob?.cancel()
+        cutoutJob?.cancel()
+        renderJob?.cancel()
+        deleteTempMasterIfNotPersisted(_uiState.value.masteredOpusFile)
         audioPlayer.release()
         audioRecorder.release()
     }

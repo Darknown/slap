@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.slap.stickers.ui.components.SlapAlertDialog
 import app.slap.stickers.ui.navigation.SlapNavHost
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTheme
@@ -62,9 +62,8 @@ private fun CrashLogDialogHost() {
     var copied by remember { mutableStateOf(false) }
 
     val reportText = crashReport ?: return
-    AlertDialog(
+    SlapAlertDialog(
         onDismissRequest = { /* Keep explicit dismiss so user doesn't lose stacktrace accidentally */ },
-        containerColor = SlapColors.Deck,
         titleContentColor = SlapColors.SignalRed,
         textContentColor = SlapColors.InkPrimary,
         title = {
@@ -106,7 +105,7 @@ private fun CrashLogDialogHost() {
                 }
             ) {
                 Text(
-                    text = if (copied) "Copied ✓" else "Copy",
+                    text = if (copied) "Copied" else "Copy",
                     style = SlapTypography.labelLarge,
                     color = SlapColors.AcidLime
                 )

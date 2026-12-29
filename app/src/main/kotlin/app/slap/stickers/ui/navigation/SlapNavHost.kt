@@ -58,7 +58,7 @@ fun SlapNavHost() {
             PackDetailScreen(
                 packId = packId,
                 viewModel = vm,
-                onBack = { navController.popBackStack() },
+                onBack = { navController.navigateUp() },
                 onAddSticker = { packType ->
                     navController.navigate(SlapRoutes.studio(packId, packType))
                 },
@@ -86,8 +86,8 @@ fun SlapNavHost() {
                 packId = packId,
                 stickerId = stickerId,
                 viewModel = vm,
-                onBack = { navController.popBackStack() },
-                onSaved = { navController.popBackStack() }
+                onBack = { navController.navigateUp() },
+                onSaved = { navController.navigateUp() }
             )
         }
 
@@ -109,8 +109,8 @@ fun SlapNavHost() {
                 packId = packId,
                 stickerId = stickerId,
                 viewModel = vm,
-                onBack = { navController.popBackStack() },
-                onSaved = { navController.popBackStack() }
+                onBack = { navController.navigateUp() },
+                onSaved = { navController.navigateUp() }
             )
         }
     }

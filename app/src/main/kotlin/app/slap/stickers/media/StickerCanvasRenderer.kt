@@ -9,8 +9,12 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withSave
+import app.slap.stickers.model.CutoutMode
 import app.slap.stickers.model.TextOverlayState
 import app.slap.stickers.model.TextOverlayStyle
 import kotlin.math.PI
@@ -26,8 +30,9 @@ data class BrushStroke(
 
 /**
  * Pure Canvas/Bitmap renderer producing exact 512x512 transparent WhatsApp sticker artwork:
- * - Source image fit with margin for outer stroke
- * - Optional ML Kit subject mask + manual Erase/Restore brush strokes
+ * - Source image fit (or center-cropped square for Circle / Rounded Square presets) with margin for outer stroke
+ * - Cutout modes: Smart AI (ML Kit mask), Circle, Rounded Square (22% corner radius), or Original
+ * - Manual Erase/Restore brush strokes composited over the base cutout mask
  * - Smooth outer sticker stroke (default 8px #FFFFFF per WhatsApp guidelines)
  * - Draggable / pinch-scalable / rotatable bold outlined text & meme overlays
  */
@@ -35,43 +40,76 @@ object StickerCanvasRenderer {
 
     fun renderStaticSticker(
         source: Bitmap,
-        cutoutMask: Bitmap?,
-        brushStrokes: List<BrushStroke>,
-        outlineWidthPx: Float,
-        outlineColorArgb: Int,
-        textOverlays: List<TextOverlayState>,
-        outputSize: Int = WhatsAppConstraints.STICKER_DIMENSION_PX
+        cutoutMask: Bitmap? = null,
+        brushStrokes: List<BrushStroke> = emptyList(),
+        outlineWidthPx: Float = 8f,
+        outlineColorArgb: Int = 0xFFFFFFFF.toInt(),
+        textOverlays: List<TextOverlayState> = emptyList(),
+        outputSize: Int = WhatsAppConstraints.STICKER_DIMENSION_PX,
+        useCutout: Boolean = cutoutMask != null,
+        cutoutMode: CutoutMode = if (useCutout) CutoutMode.SMART_AI else CutoutMode.ORIGINAL
     ): Bitmap {
-        val result = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
+        val result = createBitmap(outputSize, outputSize)
         val canvas = Canvas(result)
         canvas.drawColor(Color.TRANSPARENT)
 
         val margin = (outlineWidthPx.coerceIn(0f, 24f) + 12f)
         val avail = (outputSize - margin * 2f).coerceAtLeast(64f)
-        val scale = min(avail / source.width.coerceAtLeast(1), avail / source.height.coerceAtLeast(1))
-        val drawW = source.width * scale
-        val drawH = source.height * scale
-        val left = (outputSize - drawW) / 2f
-        val top = (outputSize - drawH) / 2f
-        val destRect = RectF(left, top, left + drawW, top + drawH)
+
+        val isShapeCutout = cutoutMode == CutoutMode.CIRCLE || cutoutMode == CutoutMode.ROUNDED_SQUARE
+        val srcRect: Rect?
+        val destRect: RectF
+
+        if (isShapeCutout) {
+            val side = min(source.width, source.height).coerceAtLeast(1)
+            val srcLeft = (source.width - side) / 2
+            val srcTop = (source.height - side) / 2
+            srcRect = Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
+            val destLeft = (outputSize - avail) / 2f
+            val destTop = (outputSize - avail) / 2f
+            destRect = RectF(destLeft, destTop, destLeft + avail, destTop + avail)
+        } else {
+            srcRect = null
+            val scale = min(avail / source.width.coerceAtLeast(1), avail / source.height.coerceAtLeast(1))
+            val drawW = source.width * scale
+            val drawH = source.height * scale
+            val left = (outputSize - drawW) / 2f
+            val top = (outputSize - drawH) / 2f
+            destRect = RectF(left, top, left + drawW, top + drawH)
+        }
 
         // 1. Build masked foreground layer
-        val fgBitmap = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
+        val fgBitmap = createBitmap(outputSize, outputSize)
         val fgCanvas = Canvas(fgBitmap)
         val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        fgCanvas.drawBitmap(source, null, destRect, imagePaint)
+        fgCanvas.drawBitmap(source, srcRect, destRect, imagePaint)
 
-        // Compose alpha mask (ML Kit mask + manual strokes)
-        if (cutoutMask != null || brushStrokes.isNotEmpty()) {
-            val maskLayer = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
+        // Compose alpha mask (Shape / ML Kit / Original base mask + manual Erase/Restore strokes)
+        val applySmartMask = cutoutMode == CutoutMode.SMART_AI && cutoutMask != null
+        val needsMask = isShapeCutout || applySmartMask || brushStrokes.isNotEmpty()
+        if (needsMask) {
+            val maskLayer = createBitmap(outputSize, outputSize)
             val maskCanvas = Canvas(maskLayer)
+            val opaquePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
 
-            if (cutoutMask != null) {
-                maskCanvas.drawBitmap(cutoutMask, null, destRect, imagePaint)
-            } else {
-                // Start fully opaque over the image bounds if only manual strokes are used
-                val opaquePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-                maskCanvas.drawRect(destRect, opaquePaint)
+            when (cutoutMode) {
+                CutoutMode.CIRCLE -> {
+                    maskCanvas.drawCircle(outputSize / 2f, outputSize / 2f, avail / 2f, opaquePaint)
+                }
+                CutoutMode.ROUNDED_SQUARE -> {
+                    val cornerRadius = avail * 0.22f
+                    maskCanvas.drawRoundRect(destRect, cornerRadius, cornerRadius, opaquePaint)
+                }
+                CutoutMode.SMART_AI -> {
+                    if (cutoutMask != null) {
+                        maskCanvas.drawBitmap(cutoutMask, null, destRect, imagePaint)
+                    } else {
+                        maskCanvas.drawRect(destRect, opaquePaint)
+                    }
+                }
+                CutoutMode.ORIGINAL -> {
+                    maskCanvas.drawRect(destRect, opaquePaint)
+                }
             }
 
             for (stroke in brushStrokes) {

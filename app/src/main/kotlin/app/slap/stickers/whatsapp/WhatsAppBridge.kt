@@ -21,6 +21,12 @@ object WhatsAppBridge {
     const val EXTRA_VALIDATION_ERROR = "validation_error"
 
     fun validatePackBeforeExport(context: Context, pack: StickerPack): PackValidationResult {
+        if (pack.name.isBlank()) {
+            return PackValidationResult.Invalid("Pack name cannot be blank.")
+        }
+        if (pack.publisher.isBlank()) {
+            return PackValidationResult.Invalid("Publisher name cannot be blank.")
+        }
         if (pack.stickers.size < WhatsAppConstraints.MIN_STICKERS_PER_PACK) {
             val missing = WhatsAppConstraints.MIN_STICKERS_PER_PACK - pack.stickers.size
             return PackValidationResult.Invalid("Add $missing more sticker${if (missing == 1) "" else "s"} before exporting.")
@@ -35,19 +41,22 @@ object WhatsAppBridge {
             return PackValidationResult.Invalid("Tray icon is missing or exceeds 50 KB.")
         }
 
-        val maxBytes = if (pack.isAnimated) {
-            WhatsAppConstraints.MAX_ANIMATED_STICKER_BYTES
-        } else {
-            WhatsAppConstraints.MAX_STATIC_STICKER_BYTES
-        }
-
         for ((index, sticker) in pack.stickers.withIndex()) {
             val imgFile = File(packDir, sticker.imageFileName)
             if (!imgFile.exists()) {
                 return PackValidationResult.Invalid("Sticker #${index + 1} file is missing.")
             }
-            if (imgFile.length() > maxBytes) {
-                return PackValidationResult.Invalid("Sticker #${index + 1} exceeds WhatsApp size limit.")
+            val sizeValid = if (pack.isAnimated) {
+                WhatsAppConstraints.isValidAnimatedStickerSize(imgFile.length())
+            } else {
+                WhatsAppConstraints.isValidStaticStickerSize(imgFile.length())
+            }
+            if (!sizeValid) {
+                return PackValidationResult.Invalid("Sticker #${index + 1} is empty or exceeds WhatsApp size limit.")
+            }
+            val validEmojis = sticker.emojis.filter { it.isNotBlank() }
+            if (validEmojis.size !in 1..3) {
+                return PackValidationResult.Invalid("Sticker #${index + 1} must have 1 to 3 emojis.")
             }
             sticker.soundFileName?.let { soundName ->
                 if (!WhatsAppConstraints.isValidSoundFileName(soundName)) {

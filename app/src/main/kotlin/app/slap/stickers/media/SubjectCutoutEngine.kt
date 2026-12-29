@@ -3,11 +3,13 @@ package app.slap.stickers.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.core.graphics.createBitmap
 import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -66,10 +68,11 @@ object SubjectCutoutEngine {
                 pixels[i] = Color.argb(alpha, 255, 255, 255)
             }
 
-            val maskBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val maskBitmap = createBitmap(width, height)
             maskBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
             CutoutResult.Success(maskBitmap)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             val hint = t.localizedMessage.orEmpty()
             val readable = if (hint.contains("Waiting for", ignoreCase = true) || hint.contains("download", ignoreCase = true)) {
                 "ML Kit model is preparing on-device. Retry in a moment or use the manual brush."

@@ -1,6 +1,7 @@
 package app.slap.stickers.ui.detail
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -38,10 +40,11 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.StarOutline
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,10 +53,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -75,10 +78,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.slap.stickers.data.PackBackupManager
 import app.slap.stickers.model.PackType
 import app.slap.stickers.model.StickerItem
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.model.WhatsAppSyncState
+import app.slap.stickers.ui.components.SlapAlertDialog
+import app.slap.stickers.ui.components.SlapSheetDragHandle
+import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.StickerArtwork
 import app.slap.stickers.ui.components.formatKb
 import app.slap.stickers.ui.theme.SlapColors
@@ -113,6 +120,14 @@ fun PackDetailScreen(
     var showEditPackDialog by remember { mutableStateOf(false) }
     var actionSticker by remember { mutableStateOf<StickerItem?>(null) }
 
+    LaunchedEffect(state.statusMessage) {
+        val msg = state.statusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusMessage()
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -134,7 +149,14 @@ fun PackDetailScreen(
     ) { uri ->
         if (uri != null && pack != null) {
             viewModel.updateTrayIconFromUri(pack.id, uri)
-            scope.launch { snackbarHostState.showSnackbar("Tray icon updated (96×96)") }
+        }
+    }
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null && pack != null) {
+            viewModel.exportPackBackup(pack.id, uri)
         }
     }
 
@@ -170,6 +192,18 @@ fun PackDetailScreen(
         }
     }
 
+    if (state.isLoading && pack == null) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SlapColors.Void)
+        ) {
+            CircularProgressIndicator(color = SlapColors.AcidLime, strokeWidth = 2.5.dp)
+        }
+        return
+    }
+
     if (pack == null) {
         Box(
             contentAlignment = Alignment.Center,
@@ -184,7 +218,7 @@ fun PackDetailScreen(
 
     Scaffold(
         containerColor = SlapColors.Void,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SlapSnackbarHost(snackbarHostState) },
         topBar = {
             Column(
                 modifier = Modifier
@@ -208,7 +242,7 @@ fun PackDetailScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.padding(end = 12.dp)
+                        modifier = Modifier.padding(end = 4.dp)
                     ) {
                         Icon(
                             imageVector = if (pack.isAnimated) Icons.Rounded.Animation else Icons.Rounded.Image,
@@ -221,6 +255,34 @@ fun PackDetailScreen(
                             style = SlapTabularStyle,
                             color = SlapColors.InkMuted
                         )
+                    }
+                    IconButton(
+                        enabled = pack.stickers.isNotEmpty() && !state.isExporting,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            try {
+                                backupExportLauncher.launch(PackBackupManager.suggestedBackupFileName(pack.name))
+                            } catch (_: ActivityNotFoundException) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No file saver available on this device.")
+                                }
+                            }
+                        }
+                    ) {
+                        if (state.isExporting) {
+                            CircularProgressIndicator(
+                                color = SlapColors.AcidLime,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.IosShare,
+                                contentDescription = "Export pack backup",
+                                tint = if (pack.stickers.isNotEmpty()) SlapColors.InkPrimary else SlapColors.InkMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
@@ -240,16 +302,25 @@ fun PackDetailScreen(
                             .border(1.dp, SlapColors.Hairline, RoundedCornerShape(14.dp))
                             .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                trayPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                try {
+                                    trayPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                } catch (_: ActivityNotFoundException) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("No photo picker available on this device.")
+                                    }
+                                }
                             }
                     ) {
                         val trayFile = state.trayFile
                         if (trayFile != null && trayFile.exists()) {
+                            val cacheKey = "tray_${pack.id}_${pack.imageDataVersion}"
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
-                                    .data("${trayFile.absolutePath}?v=${pack.imageDataVersion}")
+                                    .data(trayFile)
+                                    .memoryCacheKey(cacheKey)
+                                    .diskCacheKey(cacheKey)
                                     .build(),
                                 contentDescription = "Swap tray icon",
                                 contentScale = ContentScale.Fit,
@@ -341,14 +412,20 @@ fun PackDetailScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Sticker", style = SlapTypography.labelLarge)
+                        Text(
+                            text = "Add Sticker",
+                            style = SlapTypography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     // Primary WhatsApp CTA
                     val canExport = pack.canAddToWhatsApp
                     val ctaLabel = when {
                         !canExport -> "Add ${pack.missingStickerCount} more sticker${if (pack.missingStickerCount == 1) "" else "s"}"
-                        state.syncState == WhatsAppSyncState.SYNCED -> "Added ✓"
+                        state.syncState == WhatsAppSyncState.SYNCED -> "Added"
                         state.syncState == WhatsAppSyncState.NEEDS_UPDATE -> "Update in WhatsApp"
                         else -> "Add to WhatsApp"
                     }
@@ -378,7 +455,13 @@ fun PackDetailScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                         }
-                        Text(ctaLabel, style = SlapTypography.labelLarge, maxLines = 1)
+                        Text(
+                            text = ctaLabel,
+                            style = SlapTypography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -463,6 +546,29 @@ fun PackDetailScreen(
                             isPlayingSound = isPlaying,
                             modifier = Modifier.fillMaxSize()
                         )
+
+                        // Direct 1-tap Edit sticker icon anchored TopEnd
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(SlapColors.Void.copy(alpha = 0.84f))
+                                .border(1.dp, SlapColors.Hairline, CircleShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.stopAudio()
+                                    onEditSticker(pack.type, sticker.id)
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Edit sticker",
+                                tint = SlapColors.InkPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -483,10 +589,13 @@ fun PackDetailScreen(
 
     actionSticker?.let { sticker ->
         val idx = pack.stickers.indexOfFirst { it.id == sticker.id }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { actionSticker = null },
+            sheetState = sheetState,
             containerColor = SlapColors.Deck,
-            contentColor = SlapColors.InkPrimary
+            contentColor = SlapColors.InkPrimary,
+            dragHandle = { SlapSheetDragHandle() }
         ) {
             Column(
                 modifier = Modifier
@@ -555,6 +664,7 @@ fun PackDetailScreen(
                     onClick = {
                         val targetId = sticker.id
                         actionSticker = null
+                        viewModel.stopAudio()
                         onEditSticker(pack.type, targetId)
                     }
                 )
@@ -573,7 +683,6 @@ fun PackDetailScreen(
                     onClick = {
                         viewModel.setStickerAsTrayIcon(pack.id, sticker.id)
                         actionSticker = null
-                        scope.launch { snackbarHostState.showSnackbar("Tray icon updated") }
                     }
                 )
                 SheetActionRow(
@@ -664,11 +773,12 @@ private fun EditPackInfoDialog(
 ) {
     var name by remember { mutableStateOf(initialName) }
     var author by remember { mutableStateOf(initialAuthor) }
+    val canSave = name.isNotBlank()
 
-    AlertDialog(
+    SlapAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SlapColors.Deck,
         titleContentColor = SlapColors.InkPrimary,
+        textContentColor = SlapColors.InkPrimary,
         title = { Text("Edit Pack", style = SlapTypography.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -683,7 +793,8 @@ private fun EditPackInfoDialog(
                         focusedTextColor = SlapColors.InkPrimary,
                         unfocusedTextColor = SlapColors.InkPrimary,
                         focusedLabelColor = SlapColors.AcidLime,
-                        unfocusedLabelColor = SlapColors.InkMuted
+                        unfocusedLabelColor = SlapColors.InkMuted,
+                        cursorColor = SlapColors.AcidLime
                     )
                 )
                 OutlinedTextField(
@@ -697,14 +808,22 @@ private fun EditPackInfoDialog(
                         focusedTextColor = SlapColors.InkPrimary,
                         unfocusedTextColor = SlapColors.InkPrimary,
                         focusedLabelColor = SlapColors.AcidLime,
-                        unfocusedLabelColor = SlapColors.InkMuted
+                        unfocusedLabelColor = SlapColors.InkMuted,
+                        cursorColor = SlapColors.AcidLime
                     )
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(name, author) }) {
-                Text("Save", color = SlapColors.AcidLime, style = SlapTypography.labelLarge)
+            TextButton(
+                enabled = canSave,
+                onClick = { onSave(name.trim(), author.trim()) }
+            ) {
+                Text(
+                    text = "Save",
+                    color = if (canSave) SlapColors.AcidLime else SlapColors.InkMuted,
+                    style = SlapTypography.labelLarge
+                )
             }
         },
         dismissButton = {

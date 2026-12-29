@@ -40,7 +40,8 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       signingConfig = if (hasReleaseKeystore) {
         signingConfigs.getByName("release")
       } else {
@@ -81,6 +82,15 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
+      all { test ->
+        test.systemProperty(
+          "robolectric.dependency.repo.url",
+          System.getProperty(
+            "robolectric.dependency.repo.url",
+            "https://maven-central.storage-download.googleapis.com/maven2"
+          )
+        )
+      }
     }
   }
 }
@@ -124,6 +134,8 @@ dependencies {
 
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation(libs.robolectric)
+  testImplementation(libs.androidx.test.core)
 
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   debugImplementation(libs.androidx.compose.ui.test.manifest)

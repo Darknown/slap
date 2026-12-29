@@ -6,14 +6,19 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import androidx.core.graphics.createBitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Log
+import app.slap.stickers.model.AudioFxPreset
+import app.slap.stickers.model.LoopMode
+import app.slap.stickers.model.PlaybackSpeed
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFprobeKit
 import com.antonkarpenko.ffmpegkit.ReturnCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -21,6 +26,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -52,7 +58,49 @@ object MediaEncoder {
     fun workDir(context: Context): File = File(context.cacheDir, "slap_work").apply { mkdirs() }
 
     /**
-     * Copies any content:// URI from Photo Picker or GetContent directly into context.cacheDir
+     * Best-effort cleanup of stale temporary files/directories in `cacheDir/slap_work`.
+     */
+    fun cleanupStaleWorkFiles(
+        context: Context,
+        maxAgeMs: Long = 24 * 60 * 60 * 1000L
+    ) {
+        try {
+            val dir = File(context.cacheDir, "slap_work")
+            if (!dir.exists() || !dir.isDirectory) return
+            val cutoff = System.currentTimeMillis() - maxAgeMs.coerceAtLeast(0L)
+            dir.listFiles()?.forEach { entry ->
+                try {
+                    if (entry.lastModified() < cutoff) {
+                        if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Saves a Bitmap losslessly as PNG to [outFile] on Dispatchers.IO (used for non-destructive static edit drafts).
+     */
+    suspend fun saveBitmapAsPng(bitmap: Bitmap, outFile: File): File = withContext(Dispatchers.IO) {
+        try {
+            outFile.parentFile?.mkdirs()
+            FileOutputStream(outFile).use { fos ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                    throw IllegalStateException("Failed to compress bitmap to PNG.")
+                }
+            }
+            outFile
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Log.e(TAG, "saveBitmapAsPng failed for ${outFile.name}", t)
+            throw IllegalStateException(t.localizedMessage ?: "Failed to save PNG draft.", t)
+        }
+    }
+
+    /**
+     * Copies any content:// URI from Photo Picker or OpenDocument/GetContent directly into context.cacheDir
      * on Dispatchers.IO without calling takePersistableUriPermission().
      */
     suspend fun copyUriToTempFile(
@@ -63,7 +111,8 @@ object MediaEncoder {
     ): File = withContext(Dispatchers.IO) {
         try {
             val ext = resolveExtension(context, uri, fallbackExtension)
-            val outFile = File(workDir(context), "${prefix}_${System.currentTimeMillis()}.$ext")
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+            val outFile = File(workDir(context), "${prefix}_${System.currentTimeMillis()}_$nonce.$ext")
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outFile).use { output ->
                     input.copyTo(output)
@@ -76,6 +125,7 @@ object MediaEncoder {
             }
             outFile
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.e(TAG, "copyUriToTempFile failed for $uri", t)
             throw IllegalStateException(t.localizedMessage ?: "Failed to import selected file.", t)
         }
@@ -128,7 +178,7 @@ object MediaEncoder {
         val normalized = if (source.width == target && source.height == target && source.config == Bitmap.Config.ARGB_8888) {
             source
         } else {
-            val out = Bitmap.createBitmap(target, target, Bitmap.Config.ARGB_8888)
+            val out = createBitmap(target, target)
             val canvas = Canvas(out)
             canvas.drawColor(Color.TRANSPARENT)
             val scale = min(target.toFloat() / source.width.coerceAtLeast(1), target.toFloat() / source.height.coerceAtLeast(1))
@@ -188,9 +238,13 @@ object MediaEncoder {
         squareCrop: Boolean,
         cornerRadiusPx: Int,
         overlayPngFile: File? = null,
-        onTierAttempt: ((AnimatedEncodingTier) -> Unit)? = null
+        onTierAttempt: ((AnimatedEncodingTier) -> Unit)? = null,
+        speed: PlaybackSpeed = PlaybackSpeed.NORMAL,
+        loopMode: LoopMode = LoopMode.NORMAL,
+        isGifInput: Boolean = inputFile.extension.equals("gif", ignoreCase = true)
     ): AnimatedEncodeResult = withContext(Dispatchers.IO) {
-        val durationMs = (endMs - startMs).coerceIn(250L, WhatsAppConstraints.MAX_ANIMATED_DURATION_MS)
+        val maxSpanMs = WhatsAppConstraints.maxAnimatedSourceSpanMs(speed, loopMode)
+        val durationMs = (endMs - startMs).coerceIn(250L, maxSpanMs)
         val firstOffsetMs = (firstFrameMs - startMs).coerceIn(0L, (durationMs - 100L).coerceAtLeast(0L))
 
         val startSec = startMs.coerceAtLeast(0L) / 1000.0
@@ -214,7 +268,10 @@ object MediaEncoder {
                 squareCrop = squareCrop,
                 cornerRadiusPx = cornerRadiusPx,
                 overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath,
-                videoCodec = activeCodec
+                videoCodec = activeCodec,
+                speed = speed,
+                loopMode = loopMode,
+                isGifInput = isGifInput
             )
 
             try {
@@ -239,7 +296,10 @@ object MediaEncoder {
                             squareCrop = squareCrop,
                             cornerRadiusPx = cornerRadiusPx,
                             overlayPngPath = overlayPngFile?.takeIf { it.exists() }?.absolutePath,
-                            videoCodec = activeCodec
+                            videoCodec = activeCodec,
+                            speed = speed,
+                            loopMode = loopMode,
+                            isGifInput = isGifInput
                         )
                         session = FFmpegKit.execute(cmd)
                     }
@@ -267,6 +327,8 @@ object MediaEncoder {
                         throw IllegalStateException("FFmpeg error: $stderrTail")
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: IllegalStateException) {
                 throw e
             } catch (t: Throwable) {
@@ -285,11 +347,27 @@ object MediaEncoder {
         inputFile: File,
         outputFile: File,
         startMs: Long = 0L,
-        durationMs: Long = WhatsAppConstraints.MAX_SOUND_DURATION_MS
+        durationMs: Long = WhatsAppConstraints.MAX_SOUND_DURATION_MS,
+        fxPreset: AudioFxPreset = AudioFxPreset.NORMAL,
+        speed: PlaybackSpeed = PlaybackSpeed.NORMAL,
+        loopMode: LoopMode = LoopMode.NORMAL
     ): OpusEncodeResult = withContext(Dispatchers.IO) {
-        val clampedDurationMs = durationMs.coerceIn(200L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+        val hasTransform = speed != PlaybackSpeed.NORMAL || loopMode != LoopMode.NORMAL
+        val maxSpanMs = if (hasTransform) {
+            WhatsAppConstraints.maxAnimatedSourceSpanMs(speed, loopMode)
+        } else {
+            WhatsAppConstraints.MAX_SOUND_DURATION_MS
+        }
+        val clampedDurationMs = durationMs.coerceIn(200L, maxSpanMs)
         val startSec = startMs.coerceAtLeast(0L) / 1000.0
         val durationSec = clampedDurationMs / 1000.0
+        val expectedOutMs = if (hasTransform) {
+            (WhatsAppConstraints.effectiveAnimatedOutputDurationSec(durationSec, speed, loopMode) * 1000.0)
+                .toLong()
+                .coerceIn(200L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+        } else {
+            clampedDurationMs.coerceAtMost(WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+        }
 
         var lastError = "Audio encoding failed"
         for (bitrate in WhatsAppConstraints.SOUND_BITRATE_TIERS_KBPS) {
@@ -299,14 +377,17 @@ object MediaEncoder {
                 outputPath = outputFile.absolutePath,
                 startSec = startSec,
                 durationSec = durationSec,
-                bitrateKbps = bitrate
+                bitrateKbps = bitrate,
+                fxPreset = fxPreset,
+                speed = speed,
+                loopMode = loopMode
             )
             try {
                 val session = FFmpegKit.execute(cmd)
                 if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0) {
                     val size = outputFile.length()
                     if (WhatsAppConstraints.isValidSoundSize(size)) {
-                        val probedDuration = probeDurationMs(outputFile).takeIf { it > 0L } ?: clampedDurationMs
+                        val probedDuration = probeDurationMs(outputFile).takeIf { it > 0L } ?: expectedOutMs
                         return@withContext OpusEncodeResult(
                             outputFile = outputFile,
                             sizeBytes = size,
@@ -321,6 +402,7 @@ object MediaEncoder {
                     lastError = stderrTail
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e(TAG, "FFmpegKit.execute threw during Opus encode. cmd=$cmd", t)
                 throw IllegalStateException("FFmpeg native audio encoder error: ${t.localizedMessage ?: t.javaClass.simpleName}", t)
             }
@@ -354,6 +436,7 @@ object MediaEncoder {
             height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: height
             hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.w(TAG, "MediaMetadataRetriever probe fallback for ${file.name}", t)
         } finally {
             try {
@@ -362,8 +445,8 @@ object MediaEncoder {
             }
         }
 
-        // Supplement with FFprobeKit (for GIFs, Opus, WebM, or streams MMR couldn't inspect)
-        if (durationMs <= 0L || isGif) {
+        // Supplement with FFprobeKit whenever MMR reports missing audio, zero duration, or GIF input
+        if (durationMs <= 0L || !hasAudio || isGif) {
             try {
                 val infoSession = FFprobeKit.getMediaInformation(file.absolutePath)
                 val mediaInfo = infoSession.mediaInformation
@@ -383,12 +466,13 @@ object MediaEncoder {
                     }
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e(TAG, "FFprobeKit probe failed for ${file.name}", t)
             }
         }
 
         MediaProbeInfo(
-            durationMs = durationMs.coerceAtLeast(300L),
+            durationMs = if (durationMs > 0L) durationMs.coerceAtLeast(300L) else if (isGif) 3_000L else 0L,
             width = width.coerceAtLeast(1),
             height = height.coerceAtLeast(1),
             hasAudio = hasAudio && !isGif,
@@ -440,6 +524,7 @@ object MediaEncoder {
                 }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.w(TAG, "Filmstrip extraction skipped for ${file.name}", t)
         } finally {
             try {
@@ -461,6 +546,7 @@ object MediaEncoder {
                 retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.w(TAG, "Single frame extraction failed at ${timeMs}ms", t)
             null
         } finally {
@@ -472,17 +558,19 @@ object MediaEncoder {
     }
 
     /**
-     * Decodes mono 2 kHz PCM via FFmpegKit to produce crisp, normalized waveform bars [0.08f..1f]
-     * for the compact waveform trimmer. Always degrades gracefully to a placeholder waveform on Throwable.
+     * Decodes mono 2 kHz PCM via FFmpegKit (capped at 10 minutes via `-t 600` to prevent OOM)
+     * to produce crisp, normalized waveform bars [0.08f..1f] for the compact waveform trimmer.
+     * Always degrades gracefully to a placeholder waveform on non-cancellation Throwable.
      */
     suspend fun extractWaveformPeaks(
         context: Context,
         audioFile: File,
         bucketCount: Int = 48
     ): List<Float> = withContext(Dispatchers.IO) {
-        val pcmFile = File(workDir(context), "wf_${System.currentTimeMillis()}.pcm")
+        val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+        val pcmFile = File(workDir(context), "wf_${System.currentTimeMillis()}_$nonce.pcm")
         try {
-            val cmd = "-y -i ${WhatsAppConstraints.quotePath(audioFile.absolutePath)} -vn -ac 1 -ar 2000 -f s16le ${WhatsAppConstraints.quotePath(pcmFile.absolutePath)}"
+            val cmd = "-y -i ${WhatsAppConstraints.quotePath(audioFile.absolutePath)} -vn -sn -dn -t 600 -ac 1 -ar 2000 -f s16le ${WhatsAppConstraints.quotePath(pcmFile.absolutePath)}"
             val session = FFmpegKit.execute(cmd)
             if (!ReturnCode.isSuccess(session.returnCode) || !pcmFile.exists() || pcmFile.length() < 4) {
                 return@withContext defaultWaveform(bucketCount)
@@ -508,6 +596,7 @@ object MediaEncoder {
             }
             peaks.map { (it / globalMax).coerceIn(0.08f, 1f) }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.e(TAG, "Waveform extraction fallback for ${audioFile.name}", t)
             defaultWaveform(bucketCount)
         } finally {

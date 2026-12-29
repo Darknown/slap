@@ -1,6 +1,7 @@
 package app.slap.stickers.ui.vault
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,30 +29,33 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +79,9 @@ import app.slap.stickers.R
 import app.slap.stickers.model.PackType
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.model.WhatsAppSyncState
+import app.slap.stickers.ui.components.SlapAlertDialog
+import app.slap.stickers.ui.components.SlapSheetDragHandle
+import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.StickerArtwork
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTabularStyle
@@ -90,6 +98,8 @@ fun PackVaultScreen(
     onOpenPack: (String) -> Unit
 ) {
     val items by viewModel.items.collectAsStateWithLifecycle()
+    val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+    val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -98,6 +108,14 @@ fun PackVaultScreen(
     var showCreateSheet by remember { mutableStateOf(false) }
     var pendingDeletePack by remember { mutableStateOf<StickerPack?>(null) }
     var pendingSyncPackId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(statusMessage) {
+        val msg = statusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusMessage()
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -108,6 +126,26 @@ fun PackVaultScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importPackBackup(uri)
+        }
+    }
+
+    fun launchBackupImport() {
+        try {
+            backupImportLauncher.launch(
+                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+            )
+        } catch (_: ActivityNotFoundException) {
+            scope.launch {
+                snackbarHostState.showSnackbar("No file picker available on this device.")
+            }
+        }
     }
 
     val whatsAppLauncher = rememberLauncherForActivityResult(
@@ -148,7 +186,7 @@ fun PackVaultScreen(
 
     Scaffold(
         containerColor = SlapColors.Void,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SlapSnackbarHost(snackbarHostState) },
         topBar = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -167,34 +205,83 @@ fun PackVaultScreen(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SlapColors.AcidLime)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            showCreateSheet = true
-                        }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = SlapColors.AcidLimeInk,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "New Pack",
-                        style = SlapTypography.labelLarge,
-                        color = SlapColors.AcidLimeInk
-                    )
+                    // Import .zip backup pill
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SlapColors.Deck)
+                            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                            .clickable(enabled = !isImporting) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                launchBackupImport()
+                            }
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        if (isImporting) {
+                            CircularProgressIndicator(
+                                color = SlapColors.AcidLime,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = "Import pack backup",
+                                tint = SlapColors.InkPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Import",
+                                style = SlapTypography.labelLarge,
+                                color = SlapColors.InkPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    // + New Pack CTA
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SlapColors.AcidLime)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showCreateSheet = true
+                            }
+                            .padding(horizontal = 14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = SlapColors.AcidLimeInk,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "New Pack",
+                            style = SlapTypography.labelLarge,
+                            color = SlapColors.AcidLimeInk,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
     ) { innerPadding ->
         if (items.isEmpty()) {
             VaultEmptyState(
+                isImporting = isImporting,
                 onCreateClick = { showCreateSheet = true },
+                onImportClick = { launchBackupImport() },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
@@ -245,9 +332,8 @@ fun PackVaultScreen(
     }
 
     pendingDeletePack?.let { pack ->
-        AlertDialog(
+        SlapAlertDialog(
             onDismissRequest = { pendingDeletePack = null },
-            containerColor = SlapColors.Deck,
             titleContentColor = SlapColors.InkPrimary,
             textContentColor = SlapColors.InkMuted,
             icon = {
@@ -258,7 +344,12 @@ fun PackVaultScreen(
                 )
             },
             title = { Text("Delete \"${pack.name}\"?", style = SlapTypography.titleLarge) },
-            text = { Text("Removes all ${pack.stickers.size} stickers and sound clips in this pack from your device.") },
+            text = {
+                Text(
+                    text = "Removes all ${pack.stickers.size} stickers and sound clips in this pack from your device.",
+                    style = SlapTypography.bodyMedium
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -351,7 +442,7 @@ private fun PackVaultTile(
             item.syncState == WhatsAppSyncState.SYNCED -> Quadruple(
                 SlapColors.Void,
                 SlapColors.AcidLime,
-                "Added ✓",
+                "Added",
                 Icons.Rounded.Check
             )
             item.syncState == WhatsAppSyncState.NEEDS_UPDATE -> Quadruple(
@@ -383,9 +474,10 @@ private fun PackVaultTile(
                     }
                 )
                 .clickable(enabled = canSync) { onWhatsAppAction() }
+                .padding(horizontal = 8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (icon != null && item.syncState == WhatsAppSyncState.NEEDS_UPDATE) {
+                if (icon != null) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
@@ -398,7 +490,9 @@ private fun PackVaultTile(
                     text = label,
                     style = SlapTypography.labelLarge,
                     color = fgColor,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -453,7 +547,9 @@ private fun PackMosaicGrid(
 
 @Composable
 private fun VaultEmptyState(
+    isImporting: Boolean,
     onCreateClick: () -> Unit,
+    onImportClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -494,6 +590,17 @@ private fun VaultEmptyState(
             ) {
                 Text("Create First Pack", style = SlapTypography.labelLarge)
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(
+                onClick = onImportClick,
+                enabled = !isImporting
+            ) {
+                Text(
+                    text = if (isImporting) "Importing backup…" else "Import Backup (.zip)",
+                    style = SlapTypography.labelLarge,
+                    color = SlapColors.InkMuted
+                )
+            }
         }
     }
 }
@@ -514,12 +621,15 @@ private fun CreatePackSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = SlapColors.Deck,
-        contentColor = SlapColors.InkPrimary
+        contentColor = SlapColors.InkPrimary,
+        dragHandle = { SlapSheetDragHandle() }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
@@ -652,7 +762,10 @@ private fun PackTypeOption(
         Text(
             text = title,
             style = SlapTypography.labelLarge,
-            color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary
+            color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

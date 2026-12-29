@@ -64,13 +64,18 @@ class StickerContentProvider : ContentProvider() {
         }
     }
 
-    override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor? {
-        if (matcher.match(uri) != STICKERS_ASSET_CODE) return null
-        val ctx = context ?: return null
+    override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
+        if (!mode.startsWith("r") || mode.contains("w", ignoreCase = true) || mode.contains("t", ignoreCase = true)) {
+            throw SecurityException("Sticker assets are read-only (requested mode: $mode)")
+        }
+        if (matcher.match(uri) != STICKERS_ASSET_CODE) {
+            throw FileNotFoundException("Invalid sticker asset URI: $uri")
+        }
+        val ctx = context ?: throw FileNotFoundException("Provider context unavailable")
 
         val segments = uri.pathSegments
         if (segments.size != 3) {
-            throw IllegalArgumentException("Expected 3 path segments, got: $uri")
+            throw FileNotFoundException("Expected 3 path segments, got: $uri")
         }
         val identifier = segments[1]
         val fileName = segments[2]
@@ -79,31 +84,34 @@ class StickerContentProvider : ContentProvider() {
             !WhatsAppConstraints.isValidAssetFileName(fileName)
         ) {
             Log.w(TAG, "Rejected unsafe asset path: $uri")
-            return null
+            throw FileNotFoundException("Rejected unsafe asset path: $uri")
         }
 
-        val pack = loadPacks().firstOrNull { it.id == identifier } ?: return null
+        val pack = loadPacks().firstOrNull { it.id == identifier }
+            ?: throw FileNotFoundException("Pack not found: $identifier")
         val isKnownAsset = fileName == pack.trayImageFile ||
             pack.stickers.any { it.imageFileName == fileName || it.soundFileName == fileName }
 
         if (!isKnownAsset) {
             Log.w(TAG, "Asset not registered in pack $identifier: $fileName")
-            return null
+            throw FileNotFoundException("Asset not registered in pack $identifier: $fileName")
         }
 
-        val assetFile = File(File(File(ctx.filesDir, StickerPackRepository.PACKS_DIR_NAME), identifier), fileName)
+        val packDir = File(File(ctx.filesDir, StickerPackRepository.PACKS_DIR_NAME), identifier)
+        val assetFile = File(packDir, fileName)
+        val canonicalPackDir = packDir.canonicalPath
+        val canonicalAsset = assetFile.canonicalPath
+        if (!canonicalAsset.startsWith(canonicalPackDir + File.separator)) {
+            Log.w(TAG, "Rejected asset escaping pack directory: $uri")
+            throw FileNotFoundException("Rejected asset escaping pack directory: $uri")
+        }
         if (!assetFile.exists() || !assetFile.isFile) {
             Log.e(TAG, "Missing sticker asset on disk: ${assetFile.absolutePath}")
-            return null
+            throw FileNotFoundException("Missing sticker asset on disk: $fileName")
         }
 
-        return try {
-            val pfd = ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
-            AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
-        } catch (e: FileNotFoundException) {
-            Log.e(TAG, "Unable to open asset file: $uri", e)
-            null
-        }
+        val pfd = ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        return AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
     }
 
     override fun getType(uri: Uri): String {
@@ -183,11 +191,17 @@ class StickerContentProvider : ContentProvider() {
         if (pack != null) {
             val packDir = ctx?.let { File(File(it.filesDir, StickerPackRepository.PACKS_DIR_NAME), pack.id) }
             for (sticker in pack.stickers) {
-                val validatedSound = validateSoundForExport(packDir, sticker.soundFileName)
+                val sanitizedEmojis = sticker.emojis
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .take(3)
+                    .ifEmpty { listOf("\uD83D\uDD25") }
+                    .joinToString(",")
+                val validatedSound = validateSoundForExport(packDir, sticker.soundFileName).orEmpty()
                 cursor.addRow(
                     arrayOf<Any?>(
                         sticker.imageFileName,
-                        sticker.emojis.joinToString(","),
+                        sanitizedEmojis,
                         sticker.accessibilityText,
                         validatedSound
                     )
@@ -263,6 +277,13 @@ class StickerContentProvider : ContentProvider() {
             .scheme(ContentResolver.SCHEME_CONTENT)
             .authority(authority(context))
             .appendPath(METADATA)
+            .build()
+
+        fun stickersUri(context: Context, packId: String): Uri = Uri.Builder()
+            .scheme(ContentResolver.SCHEME_CONTENT)
+            .authority(authority(context))
+            .appendPath(STICKERS)
+            .appendPath(packId)
             .build()
     }
 }

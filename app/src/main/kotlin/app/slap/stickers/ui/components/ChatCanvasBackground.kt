@@ -40,6 +40,7 @@ fun ChatCanvasSurface(
     mode: CanvasBackgroundMode,
     onCycleMode: () -> Unit,
     modifier: Modifier = Modifier,
+    topStartContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
@@ -104,6 +105,16 @@ fun ChatCanvasSurface(
         }
 
         content()
+
+        if (topStartContent != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+            ) {
+                topStartContent()
+            }
+        }
 
         // 1-tap background switcher anchored cleanly top-end
         Row(
