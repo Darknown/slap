@@ -106,7 +106,8 @@ jobs:
             "- **SLAP.apk** (recommended): Optimized, signed release APK ready to install on Android." \
             "- **SLAP-debug.apk**: Debug build for local troubleshooting." \
             "" \
-            "### What's new in v1.1.0" \
+            "### What's new in v1.1.1" \
+            "- Fix immediate cold-start crash in release builds by keeping ML Kit component registrar and Coil service loader constructors in R8 rules." \
             "- Share photos, GIFs, or videos directly into SLAP from Android's share sheet with Open in Studio or Quick Add." \
             "- Import existing \`.wastickers\`, \`.stickify\`, and SLAP \`.zip\` sticker packs." \
             "- Bulk multi-photo import for static packs with optional Smart Cutout + 8px white stroke." \

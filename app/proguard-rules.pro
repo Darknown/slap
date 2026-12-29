@@ -14,11 +14,52 @@
 -dontwarn com.antonkarpenko.ffmpegkit.**
 -dontwarn com.arthenica.smartexception.**
 
-# ML Kit Subject Segmentation & Vision Common
+# ML Kit, Firebase Components & DataTransport (R8 full mode strips <init>() without explicit member rules!)
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+    *;
+}
+-keep class com.google.mlkit.common.** { *; }
 -keep class com.google.mlkit.vision.segmentation.subject.** { *; }
 -keep class com.google.mlkit.vision.common.** { *; }
+-keep class * implements com.google.android.datatransport.runtime.backends.BackendFactory {
+    public <init>();
+    *;
+}
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
+
+# AndroidX Startup, Lifecycle ViewModels, VersionedParcelable, Room/WorkManager reflective constructors
+-keep class * implements androidx.startup.Initializer {
+    public <init>();
+}
+-keepclassmembers,allowobfuscation class * extends androidx.lifecycle.ViewModel {
+    public <init>();
+    public <init>(androidx.lifecycle.SavedStateHandle);
+}
+-keepclassmembers,allowobfuscation class * extends androidx.lifecycle.AndroidViewModel {
+    public <init>(android.app.Application);
+    public <init>(android.app.Application, androidx.lifecycle.SavedStateHandle);
+}
+-keep class * implements androidx.versionedparcelable.VersionedParcelable {
+    public <init>();
+}
+-keep class * extends androidx.room.RoomDatabase {
+    public <init>();
+}
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# Coil 3 ServiceLoader targets
+-keep class * implements coil3.util.DecoderServiceLoaderTarget {
+    public <init>();
+    *;
+}
+-keep class * implements coil3.util.FetcherServiceLoaderTarget {
+    public <init>();
+    *;
+}
 
 # Kotlinx Serialization & SLAP Data Models
 -dontnote kotlinx.serialization.AnnotationsKt
