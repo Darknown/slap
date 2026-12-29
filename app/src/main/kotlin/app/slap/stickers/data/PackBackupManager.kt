@@ -6,6 +6,7 @@ import app.slap.stickers.media.WhatsAppConstraints
 import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.model.PackBackupManifest
 import app.slap.stickers.model.StickerPack
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -191,6 +192,7 @@ object PackBackupManager {
                 manifestFile.readText(Charsets.UTF_8)
             )
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             throw IllegalArgumentException("Invalid backup manifest: ${t.localizedMessage ?: "malformed JSON"}", t)
         }
 

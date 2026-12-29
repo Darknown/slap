@@ -96,9 +96,12 @@ fun SoundStripControl(
     onSelectAudioFx: (AudioFxPreset) -> Unit = {},
     showCaptureControls: Boolean = true,
     showWaveformTrimmer: Boolean = true,
-    showClearButton: Boolean = true
+    showClearButton: Boolean = true,
+    countdownRemaining: Int? = null,
+    onCancelCountdown: () -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
+    val isCountingDown = countdownRemaining != null
     val safeMaxWindow = maxWindowMs.coerceIn(300L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
     val safeDuration = durationMs.coerceAtLeast(100L)
     val (clampedStart, clampedEnd) = WhatsAppConstraints.clampAudioTrimWindow(
@@ -128,8 +131,37 @@ fun SoundStripControl(
             .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
             .padding(12.dp)
     ) {
-        // Header: Recording Live Status OR Attached Audio Bar OR Empty prompt
+        // Header: Countdown OR Recording Live Status OR Attached Audio Bar OR Empty prompt
         when {
+            isCountingDown -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .alpha(pulseAlpha)
+                                .clip(CircleShape)
+                                .background(SlapColors.AcidLime)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Starting in $countdownRemaining...",
+                            style = SlapTabularStyle,
+                            color = SlapColors.AcidLime
+                        )
+                    }
+                    Text(
+                        text = "Synced · ${formatMs(safeMaxWindow)}",
+                        style = SlapTypography.labelSmall,
+                        color = SlapColors.InkMuted
+                    )
+                }
+            }
+
             isRecording -> {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -276,7 +308,7 @@ fun SoundStripControl(
         }
 
         // Waveform trimmer canvas (live recording meter OR interactive 3-zone window trimmer)
-        if (isRecording || (hasAudio && showWaveformTrimmer)) {
+        if (isRecording || (hasAudio && showWaveformTrimmer && !isCountingDown)) {
             Spacer(modifier = Modifier.height(10.dp))
             WaveformTrimmerCanvas(
                 peaks = if (isRecording) liveRecordingPeaks else peaks,
@@ -335,7 +367,7 @@ fun SoundStripControl(
         }
 
         // 1-Tap Audio FX Presets (Normal, Chipmunk, Deep, Bass Boost)
-        if (hasAudio && !isRecording) {
+        if (hasAudio && !isRecording && !isCountingDown) {
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -374,7 +406,7 @@ fun SoundStripControl(
             }
         }
 
-        // Tap-to-Record / Tap-to-Stop + Import Audio buttons
+        // Tap-to-Record / Tap-to-Stop / Cancel Countdown + Import Audio buttons
         if (showCaptureControls) {
             Spacer(modifier = Modifier.height(10.dp))
             Row(
@@ -387,61 +419,101 @@ fun SoundStripControl(
                         .weight(1f)
                         .height(42.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isRecording) SlapColors.SignalRed else SlapColors.Void)
+                        .background(
+                            when {
+                                isRecording -> SlapColors.SignalRed
+                                isCountingDown -> SlapColors.AcidLime.copy(alpha = 0.14f)
+                                else -> SlapColors.Void
+                            }
+                        )
                         .border(
-                            width = 1.dp,
-                            color = if (isRecording) SlapColors.SignalRed else SlapColors.Hairline,
+                            width = if (isCountingDown) 1.5.dp else 1.dp,
+                            color = when {
+                                isRecording -> SlapColors.SignalRed
+                                isCountingDown -> SlapColors.AcidLime
+                                else -> SlapColors.Hairline
+                            },
                             shape = RoundedCornerShape(10.dp)
                         )
                         .clickable {
-                            haptics.performHapticFeedback(
-                                if (isRecording) HapticFeedbackType.TextHandleMove else HapticFeedbackType.LongPress
-                            )
-                            if (isRecording) onStopRecord() else onStartRecord()
+                            when {
+                                isCountingDown -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCancelCountdown()
+                                }
+                                isRecording -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onStopRecord()
+                                }
+                                else -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onStartRecord()
+                                }
+                            }
                         }
                         .padding(horizontal = 10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isRecording) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .alpha(pulseAlpha)
-                                    .clip(CircleShape)
-                                    .background(SlapColors.InkPrimary)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.Stop,
-                                contentDescription = "Stop recording",
-                                tint = SlapColors.InkPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Stop · ${formatMs(recordingElapsedMs)}",
-                                style = SlapTabularStyle,
-                                color = SlapColors.InkPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Mic,
-                                contentDescription = if (hasAudio) "Re-record voice" else "Record voice",
-                                tint = SlapColors.SignalRed,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (hasAudio) "Re-record" else "Record",
-                                style = SlapTypography.labelLarge,
-                                color = SlapColors.InkPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        when {
+                            isCountingDown -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Cancel countdown",
+                                    tint = SlapColors.AcidLime,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Cancel ($countdownRemaining)",
+                                    style = SlapTabularStyle,
+                                    color = SlapColors.AcidLime,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            isRecording -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .alpha(pulseAlpha)
+                                        .clip(CircleShape)
+                                        .background(SlapColors.InkPrimary)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = "Stop recording",
+                                    tint = SlapColors.InkPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Stop · ${formatMs(recordingElapsedMs)}",
+                                    style = SlapTabularStyle,
+                                    color = SlapColors.InkPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = if (hasAudio) "Re-record voice" else "Record voice",
+                                    tint = SlapColors.SignalRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (hasAudio) "Re-record" else "Record",
+                                    style = SlapTypography.labelLarge,
+                                    color = SlapColors.InkPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -454,24 +526,25 @@ fun SoundStripControl(
                         .clip(RoundedCornerShape(10.dp))
                         .background(SlapColors.Void)
                         .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                        .clickable(enabled = !isRecording) {
+                        .clickable(enabled = !isRecording && !isCountingDown) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onImportAudio()
                         }
                         .padding(horizontal = 10.dp)
                 ) {
+                    val importDisabled = isRecording || isCountingDown
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.AudioFile,
                             contentDescription = "Import audio",
-                            tint = if (isRecording) SlapColors.InkMuted else SlapColors.InkPrimary,
+                            tint = if (importDisabled) SlapColors.InkMuted else SlapColors.InkPrimary,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Import Audio",
                             style = SlapTypography.labelLarge,
-                            color = if (isRecording) SlapColors.InkMuted else SlapColors.InkPrimary,
+                            color = if (importDisabled) SlapColors.InkMuted else SlapColors.InkPrimary,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis

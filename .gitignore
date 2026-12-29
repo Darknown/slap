@@ -14,3 +14,7 @@
 .cxx
 local.properties
 .agents/
+*.jks
+*.keystore
+*.p12
+/dist/

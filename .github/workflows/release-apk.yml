@@ -74,30 +74,61 @@ jobs:
           path: dist/*.apk
           retention-days: 30
 
-      - name: Publish public latest GitHub Release
+      - name: Publish public GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          VERSION_NAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)"
+          if [[ -z "$VERSION_NAME" ]]; then
+            VERSION_NAME="1.1.0"
+          fi
+
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             TITLE="SLAP ${TAG}"
+            LATEST_FLAG="--latest"
+            PRERELEASE_FLAG="--prerelease=false"
           else
             TAG="latest"
-            TITLE="SLAP v1.0.0 (Build #${GITHUB_RUN_NUMBER})"
+            TITLE="SLAP v${VERSION_NAME} (Build #${GITHUB_RUN_NUMBER})"
+            if gh release list --limit 50 --json tagName --jq '.[].tagName' | grep -q '^v'; then
+              LATEST_FLAG="--latest=false"
+              PRERELEASE_FLAG="--prerelease"
+            else
+              LATEST_FLAG="--latest"
+              PRERELEASE_FLAG="--prerelease=false"
+            fi
           fi
 
-          NOTES="Signed Android APK build for commit \`${GITHUB_SHA::7}\` (Android 8.0+, arm64-v8a).
-
-          - **SLAP.apk** (recommended): Optimized, signed release APK ready to install on Android.
-          - **SLAP-debug.apk**: Debug build for local troubleshooting."
+          NOTES="$(printf '%s\n' \
+            "Signed Android APK build for commit \`${GITHUB_SHA::7}\` (Android 8.0+, arm64-v8a)." \
+            "" \
+            "- **SLAP.apk** (recommended): Optimized, signed release APK ready to install on Android." \
+            "- **SLAP-debug.apk**: Debug build for local troubleshooting." \
+            "" \
+            "### What's new in v1.1.0" \
+            "- Share photos, GIFs, or videos directly into SLAP from Android's share sheet with Open in Studio or Quick Add." \
+            "- Import existing \`.wastickers\`, \`.stickify\`, and SLAP \`.zip\` sticker packs." \
+            "- Bulk multi-photo import for static packs with optional Smart Cutout + 8px white stroke." \
+            "- 3-2-1 haptic voiceover countdown synced with Frame 1 animated preview and automatic mic latency trim." \
+            "- Filmstrip video frame thumbnails behind the animated timeline trimmer.")"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/SLAP.apk dist/SLAP-debug.apk --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest --prerelease=false --draft=false
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" "$LATEST_FLAG" "$PRERELEASE_FLAG" --draft=false
           else
-            gh release create "$TAG" dist/SLAP.apk dist/SLAP-debug.apk \
-              --title "$TITLE" \
-              --notes "$NOTES" \
-              --target "$GITHUB_SHA" \
-              --latest
+            CREATE_ARGS=(
+              "$TAG"
+              "dist/SLAP.apk"
+              "dist/SLAP-debug.apk"
+              --title "$TITLE"
+              --notes "$NOTES"
+              --target "$GITHUB_SHA"
+            )
+            if [[ "$LATEST_FLAG" == "--latest" ]]; then
+              CREATE_ARGS+=(--latest)
+            else
+              CREATE_ARGS+=(--latest=false --prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
           fi

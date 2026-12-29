@@ -178,7 +178,8 @@ class StickerPackRepository(private val appContext: Context) {
         staticDraft: StaticEditDraft? = null,
         draftSourcePng: File? = null,
         draftMaskPng: File? = null,
-        audioFx: AudioFxPreset = AudioFxPreset.NORMAL
+        audioFx: AudioFxPreset = AudioFxPreset.NORMAL,
+        bumpVersion: Boolean = true
     ): StickerItem = mutex.withLock {
         val pack = _packs.value.firstOrNull { it.id == packId }
             ?: throw IllegalArgumentException("Pack not found: $packId")
@@ -311,14 +312,37 @@ class StickerPackRepository(private val appContext: Context) {
                 }
                 p.copy(
                     stickers = newStickers,
-                    imageDataVersion = p.imageDataVersion + 1,
+                    imageDataVersion = if (bumpVersion) p.imageDataVersion + 1 else p.imageDataVersion,
                     updatedAtEpochMs = now
                 )
             }
         }
         persistLocked(updated)
-        notifyProviderChanged(packId)
+        if (bumpVersion) {
+            notifyProviderChanged(packId)
+        }
         item
+    }
+
+    /**
+     * Increments `imageDataVersion` once and notifies WhatsApp's ContentProvider after a batch
+     * of `saveSticker(..., bumpVersion = false)` mutations completes.
+     */
+    suspend fun bumpPackVersion(packId: String): Unit = mutex.withLock {
+        val now = System.currentTimeMillis()
+        var found = false
+        val updated = _packs.value.map { p ->
+            if (p.id == packId) {
+                found = true
+                p.copy(
+                    imageDataVersion = p.imageDataVersion + 1,
+                    updatedAtEpochMs = now
+                )
+            } else p
+        }
+        if (!found) return
+        persistLocked(updated)
+        notifyProviderChanged(packId)
     }
 
     suspend fun deleteSticker(packId: String, stickerId: String): Unit = mutex.withLock {
@@ -496,6 +520,23 @@ class StickerPackRepository(private val appContext: Context) {
      */
     suspend fun importPackBackup(inputStream: InputStream): StickerPack {
         return PackBackupManager.importPackFromStream(appContext, this, inputStream)
+    }
+
+    /**
+     * Imports a SLAP `.zip`, `.wastickers`, or `.stickify` pack archive from [inputStream].
+     */
+    suspend fun importExternalPack(
+        inputStream: InputStream,
+        fallbackPackName: String? = null,
+        onProgress: (ExternalImportProgress) -> Unit = {}
+    ): ExternalImportResult {
+        return ExternalPackImporter.importFromStream(
+            context = appContext,
+            repository = this,
+            inputStream = inputStream,
+            fallbackPackName = fallbackPackName,
+            onProgress = onProgress
+        )
     }
 
     /**

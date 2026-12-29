@@ -44,7 +44,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -99,6 +101,7 @@ fun PackVaultScreen(
 ) {
     val items by viewModel.items.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+    val importProgressText by viewModel.importProgressText.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -138,9 +141,7 @@ fun PackVaultScreen(
 
     fun launchBackupImport() {
         try {
-            backupImportLauncher.launch(
-                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
-            )
+            backupImportLauncher.launch(arrayOf("*/*"))
         } catch (_: ActivityNotFoundException) {
             scope.launch {
                 snackbarHostState.showSnackbar("No file picker available on this device.")
@@ -188,89 +189,116 @@ fun PackVaultScreen(
         containerColor = SlapColors.Void,
         snackbarHost = { SlapSnackbarHost(snackbarHostState) },
         topBar = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 16.dp)
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.slap_brand_mark),
-                    contentDescription = "SLAP",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(38.dp)
-                )
-
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 16.dp)
                 ) {
-                    // Import .zip backup pill
+                    Image(
+                        painter = painterResource(id = R.drawable.slap_brand_mark),
+                        contentDescription = "SLAP",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(38.dp)
+                    )
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SlapColors.Deck)
-                            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isImporting) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                launchBackupImport()
-                            }
-                            .padding(horizontal = 12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (isImporting) {
-                            CircularProgressIndicator(
-                                color = SlapColors.AcidLime,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        } else {
+                        // Import pack (.zip / .wastickers / .stickify)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SlapColors.Deck)
+                                .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                                .clickable(enabled = !isImporting) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    launchBackupImport()
+                                }
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            if (isImporting) {
+                                CircularProgressIndicator(
+                                    color = SlapColors.AcidLime,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileDownload,
+                                    contentDescription = "Import pack",
+                                    tint = SlapColors.InkPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Import",
+                                    style = SlapTypography.labelLarge,
+                                    color = SlapColors.InkPrimary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        // + New Pack CTA
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SlapColors.AcidLime)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showCreateSheet = true
+                                }
+                                .padding(horizontal = 14.dp)
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.FileDownload,
-                                contentDescription = "Import pack backup",
-                                tint = SlapColors.InkPrimary,
-                                modifier = Modifier.size(16.dp)
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = SlapColors.AcidLimeInk,
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Import",
+                                text = "New Pack",
                                 style = SlapTypography.labelLarge,
-                                color = SlapColors.InkPrimary,
+                                color = SlapColors.AcidLimeInk,
                                 maxLines = 1,
                                 softWrap = false
                             )
                         }
                     }
+                }
 
-                    // + New Pack CTA
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                if (isImporting) {
+                    Column(
                         modifier = Modifier
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SlapColors.AcidLime)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showCreateSheet = true
-                            }
-                            .padding(horizontal = 14.dp)
+                            .fillMaxWidth()
+                            .background(SlapColors.Deck)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            tint = SlapColors.AcidLimeInk,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        HorizontalDivider(color = SlapColors.Hairline, thickness = 1.dp)
                         Text(
-                            text = "New Pack",
-                            style = SlapTypography.labelLarge,
-                            color = SlapColors.AcidLimeInk,
+                            text = importProgressText ?: "Importing pack...",
+                            style = SlapTypography.labelMedium,
+                            color = SlapColors.InkPrimary,
                             maxLines = 1,
-                            softWrap = false
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                        )
+                        LinearProgressIndicator(
+                            color = SlapColors.AcidLime,
+                            trackColor = SlapColors.Hairline,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
                         )
                     }
                 }
@@ -280,6 +308,7 @@ fun PackVaultScreen(
         if (items.isEmpty()) {
             VaultEmptyState(
                 isImporting = isImporting,
+                importProgressText = importProgressText,
                 onCreateClick = { showCreateSheet = true },
                 onImportClick = { launchBackupImport() },
                 modifier = Modifier
@@ -548,6 +577,7 @@ private fun PackMosaicGrid(
 @Composable
 private fun VaultEmptyState(
     isImporting: Boolean,
+    importProgressText: String?,
     onCreateClick: () -> Unit,
     onImportClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -596,7 +626,11 @@ private fun VaultEmptyState(
                 enabled = !isImporting
             ) {
                 Text(
-                    text = if (isImporting) "Importing backup…" else "Import Backup (.zip)",
+                    text = if (isImporting) {
+                        importProgressText ?: "Importing pack..."
+                    } else {
+                        "Import Pack (.zip / .wastickers)"
+                    },
                     style = SlapTypography.labelLarge,
                     color = SlapColors.InkMuted
                 )

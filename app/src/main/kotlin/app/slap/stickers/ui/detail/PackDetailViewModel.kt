@@ -2,21 +2,29 @@ package app.slap.stickers.ui.detail
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.net.Uri
-import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.slap.stickers.SlapApplication
 import app.slap.stickers.media.AudioPlaybackState
 import app.slap.stickers.media.AudioPreviewPlayer
+import app.slap.stickers.media.BitmapDecodeUtils
+import app.slap.stickers.media.CutoutResult
+import app.slap.stickers.media.MediaEncoder
+import app.slap.stickers.media.StickerCanvasRenderer
+import app.slap.stickers.media.SubjectCutoutEngine
+import app.slap.stickers.media.WhatsAppConstraints
+import app.slap.stickers.model.CutoutMode
+import app.slap.stickers.model.StaticEditDraft
 import app.slap.stickers.model.StickerItem
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.model.WhatsAppSyncState
 import app.slap.stickers.whatsapp.WhitelistCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +33,17 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.max
+import java.util.UUID
+
+enum class BulkImportMode {
+    SMART_CUTOUT_STROKE,
+    KEEP_SQUARE
+}
+
+data class BulkImportProgress(
+    val current: Int,
+    val total: Int
+)
 
 data class PackDetailUiState(
     val isLoading: Boolean = true,
@@ -34,8 +52,15 @@ data class PackDetailUiState(
     val syncState: WhatsAppSyncState = WhatsAppSyncState.NOT_ADDED,
     val audioState: AudioPlaybackState = AudioPlaybackState(),
     val isExporting: Boolean = false,
+    val bulkImportProgress: BulkImportProgress? = null,
     val statusMessage: String? = null
-)
+) {
+    val isBulkImporting: Boolean
+        get() = bulkImportProgress != null
+
+    val remainingSlots: Int
+        get() = (WhatsAppConstraints.MAX_STICKERS_PER_PACK - (pack?.stickers?.size ?: 0)).coerceAtLeast(0)
+}
 
 private data class PackSyncSnapshot(
     val isLoading: Boolean,
@@ -52,7 +77,10 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     private val packIdFlow = MutableStateFlow("")
     private val syncTick = MutableStateFlow(0)
     private val isExportingFlow = MutableStateFlow(false)
+    private val bulkProgressFlow = MutableStateFlow<BulkImportProgress?>(null)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
+
+    private var bulkImportJob: Job? = null
 
     /**
      * Upstream pack + WhatsApp sync snapshot flow.
@@ -84,8 +112,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
         packSnapshotFlow,
         audioPlayer.state,
         isExportingFlow,
+        bulkProgressFlow,
         statusMessageFlow
-    ) { snapshot, audio, exporting, status ->
+    ) { snapshot, audio, exporting, bulkProgress, status ->
         PackDetailUiState(
             isLoading = snapshot.isLoading,
             pack = snapshot.pack,
@@ -93,6 +122,7 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
             syncState = snapshot.syncState,
             audioState = audio,
             isExporting = exporting,
+            bulkImportProgress = bulkProgress,
             statusMessage = status ?: audio.errorMessage
         )
     }.stateIn(
@@ -144,10 +174,13 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    internal var cutoutProvider: suspend (Bitmap) -> CutoutResult = SubjectCutoutEngine::extractForegroundMask
+    internal var staticWebpEncoder: suspend (Bitmap, File) -> Long = MediaEncoder::encodeStaticStickerWebp
+
     fun updateTrayIconFromUri(packId: String, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val bitmap = decodeDownsampledTrayBitmap(uri, maxDim = 256)
+                val bitmap = BitmapDecodeUtils.decodeSampledOrientedBitmap(getApplication(), uri, maxDim = 256)
                     ?: throw IllegalStateException("Could not decode selected image.")
                 try {
                     repository.updateTrayIconFromBitmap(packId, bitmap)
@@ -162,36 +195,155 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun decodeDownsampledTrayBitmap(uri: Uri, maxDim: Int): Bitmap? {
-        val resolver = getApplication<Application>().contentResolver
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val source = ImageDecoder.createSource(resolver, uri)
-            return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val w = info.size.width.coerceAtLeast(1)
-                val h = info.size.height.coerceAtLeast(1)
-                val longest = max(w, h)
-                if (longest > maxDim) {
-                    val scale = maxDim.toFloat() / longest.toFloat()
-                    decoder.setTargetSize(
-                        (w * scale).toInt().coerceAtLeast(1),
-                        (h * scale).toInt().coerceAtLeast(1)
-                    )
+    fun bulkImportPhotos(
+        packId: String,
+        uris: List<Uri>,
+        mode: BulkImportMode
+    ) {
+        if (bulkImportJob?.isActive == true) return
+        if (uris.isEmpty()) return
+
+        val pack = repository.getPackById(packId)
+        if (pack == null || pack.isAnimated) return
+
+        val remainingSlots = (WhatsAppConstraints.MAX_STICKERS_PER_PACK - pack.stickers.size).coerceAtLeast(0)
+        if (remainingSlots <= 0) {
+            statusMessageFlow.value = "Pack is full (30/30)."
+            return
+        }
+
+        val clampedUris = uris.take(remainingSlots)
+        val wasClamped = uris.size > clampedUris.size
+
+        bulkImportJob = viewModelScope.launch(Dispatchers.IO) {
+            var addedCount = 0
+            var failedCount = 0
+            val workDir = MediaEncoder.workDir(getApplication())
+
+            try {
+                for ((index, uri) in clampedUris.withIndex()) {
+                    coroutineContext.ensureActive()
+                    bulkProgressFlow.value = BulkImportProgress(current = index + 1, total = clampedUris.size)
+
+                    val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+                    val tempWebp = File(workDir, "bulk_${System.currentTimeMillis()}_$nonce.webp")
+                    val tempDraftSrc = File(workDir, "bulk_src_${System.currentTimeMillis()}_$nonce.png")
+                    var tempDraftMask: File? = null
+                    var sourceBitmap: Bitmap? = null
+                    var cutoutMask: Bitmap? = null
+                    var renderedBitmap: Bitmap? = null
+
+                    try {
+                        sourceBitmap = BitmapDecodeUtils.decodeSampledOrientedBitmap(getApplication(), uri, maxDim = 1024)
+                        val source = sourceBitmap
+                        if (source == null) {
+                            failedCount++
+                            continue
+                        }
+
+                        var resolvedCutoutMode = CutoutMode.ORIGINAL
+                        var outlineWidthPx = 0f
+
+                        if (mode == BulkImportMode.SMART_CUTOUT_STROKE) {
+                            outlineWidthPx = 8f
+                            when (val cutout = cutoutProvider(source)) {
+                                is CutoutResult.Success -> {
+                                    resolvedCutoutMode = CutoutMode.SMART_AI
+                                    cutoutMask = cutout.alphaMask
+                                }
+                                is CutoutResult.Failure -> {
+                                    // Graceful fallback: keep ORIGINAL photo with 8px white stroke
+                                    resolvedCutoutMode = CutoutMode.ORIGINAL
+                                    cutoutMask = null
+                                }
+                            }
+                        }
+
+                        val maskForRender = cutoutMask
+                        renderedBitmap = withContext(Dispatchers.Default) {
+                            StickerCanvasRenderer.renderStaticSticker(
+                                source = source,
+                                cutoutMask = if (resolvedCutoutMode == CutoutMode.SMART_AI) maskForRender else null,
+                                outlineWidthPx = outlineWidthPx,
+                                outlineColorArgb = 0xFFFFFFFF.toInt(),
+                                outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX,
+                                useCutout = resolvedCutoutMode != CutoutMode.ORIGINAL,
+                                cutoutMode = resolvedCutoutMode
+                            )
+                        }
+
+                        staticWebpEncoder(renderedBitmap, tempWebp)
+                        MediaEncoder.saveBitmapAsPng(source, tempDraftSrc)
+                        if (maskForRender != null) {
+                            val maskFile = File(workDir, "bulk_mask_${System.currentTimeMillis()}_$nonce.png")
+                            tempDraftMask = maskFile
+                            MediaEncoder.saveBitmapAsPng(maskForRender, maskFile)
+                        }
+
+                        val draft = StaticEditDraft(
+                            cutoutMode = resolvedCutoutMode,
+                            outlineWidthPx = outlineWidthPx,
+                            outlineColorArgb = 0xFFFFFFFF.toInt()
+                        )
+
+                        repository.saveSticker(
+                            packId = packId,
+                            stickerId = null,
+                            webpFile = tempWebp,
+                            soundOpusFile = null,
+                            soundDurationMs = 0L,
+                            staticDraft = draft,
+                            draftSourcePng = tempDraftSrc,
+                            draftMaskPng = tempDraftMask,
+                            bumpVersion = false
+                        )
+                        addedCount++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        failedCount++
+                    } finally {
+                        renderedBitmap?.recycle()
+                        cutoutMask?.recycle()
+                        sourceBitmap?.recycle()
+                        tempWebp.delete()
+                        tempDraftSrc.delete()
+                        tempDraftMask?.delete()
+                    }
                 }
+
+                statusMessageFlow.value = when {
+                    addedCount > 0 -> {
+                        val noun = if (addedCount == 1) "sticker" else "stickers"
+                        val notes = buildList {
+                            if (failedCount > 0) add("$failedCount failed")
+                            if (wasClamped) add("capped at 30")
+                        }
+                        val suffix = if (notes.isNotEmpty()) " (${notes.joinToString(", ")})" else ""
+                        "Added $addedCount $noun$suffix"
+                    }
+                    failedCount > 0 -> "Could not import selected photos."
+                    else -> null
+                }
+            } catch (ce: CancellationException) {
+                if (addedCount > 0) {
+                    val noun = if (addedCount == 1) "sticker" else "stickers"
+                    statusMessageFlow.value = "Bulk import cancelled ($addedCount $noun added)"
+                }
+                throw ce
+            } finally {
+                if (addedCount > 0) {
+                    withContext(NonCancellable) {
+                        repository.bumpPackVersion(packId)
+                    }
+                }
+                bulkProgressFlow.value = null
+                bulkImportJob = null
             }
         }
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-        val maxSide = max(opts.outWidth, opts.outHeight).coerceAtLeast(1)
-        var sampleSize = 1
-        while (maxSide / (sampleSize * 2) >= maxDim) {
-            sampleSize *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+    }
+
+    fun cancelBulkImport() {
+        bulkImportJob?.cancel()
     }
 
     fun exportPackBackup(packId: String, uri: Uri) {
@@ -276,6 +428,7 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
 
     override fun onCleared() {
         super.onCleared()
+        bulkImportJob?.cancel()
         audioPlayer.release()
     }
 }

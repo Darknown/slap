@@ -2,6 +2,7 @@ package app.slap.stickers.ui.vault
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.slap.stickers.SlapApplication
@@ -34,6 +35,9 @@ class PackVaultViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _importProgressText = MutableStateFlow<String?>(null)
+    val importProgressText: StateFlow<String?> = _importProgressText.asStateFlow()
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -92,22 +96,62 @@ class PackVaultViewModel(application: Application) : AndroidViewModel(applicatio
         if (_isImporting.value) return
         viewModelScope.launch {
             _isImporting.value = true
+            _importProgressText.value = "Reading archive..."
             try {
-                val imported = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
+                    val displayName = resolveDisplayName(uri)
                     val stream = getApplication<Application>().contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Could not open selected backup file.")
-                    stream.use { repository.importPackBackup(it) }
+                        ?: throw IllegalStateException("Could not open selected archive file.")
+                    stream.use {
+                        repository.importExternalPack(
+                            inputStream = it,
+                            fallbackPackName = displayName,
+                            onProgress = { progress ->
+                                _importProgressText.value = if (progress.total > 1) {
+                                    "${progress.stage} ${progress.completed}/${progress.total}"
+                                } else {
+                                    progress.stage
+                                }
+                            }
+                        )
+                    }
                 }
                 refreshSyncStatus()
+                val imported = result.pack
                 val count = imported.stickers.size
                 val noun = if (count == 1) "sticker" else "stickers"
-                _statusMessage.value = "Imported \"${imported.name}\" ($count $noun)"
+                val notes = buildList {
+                    if (result.truncatedCount > 0) add("capped at 30")
+                    if (result.skippedCount > 0) add("${result.skippedCount} skipped")
+                }
+                val suffix = if (notes.isNotEmpty()) " (${notes.joinToString(", ")})" else ""
+                _statusMessage.value = "Imported \"${imported.name}\" ($count $noun)$suffix"
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _statusMessage.value = "Import failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
             } finally {
                 _isImporting.value = false
+                _importProgressText.value = null
             }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return try {
+            getApplication<Application>().contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                } else null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 

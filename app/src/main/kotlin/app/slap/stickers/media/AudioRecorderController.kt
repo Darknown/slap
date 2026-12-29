@@ -83,7 +83,10 @@ class AudioRecorderController(
             return StartRecordingResult.Failed("Microphone permission is required to record voice.")
         }
 
-        val clampedMaxMs = maxDurationMs.coerceIn(500L, WhatsAppConstraints.MAX_SOUND_DURATION_MS)
+        val clampedMaxMs = maxDurationMs.coerceIn(
+            WhatsAppConstraints.MIN_VOICEOVER_DURATION_MS,
+            WhatsAppConstraints.MAX_SOUND_DURATION_MS
+        )
         val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
         val outFile = File(MediaEncoder.workDir(context), "voice_${System.currentTimeMillis()}_$nonce.m4a")
 

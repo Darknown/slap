@@ -2,6 +2,9 @@ package app.slap.stickers.ui.detail
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.os.Build
+import android.os.ext.SdkExtensions
+import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,12 +38,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CropSquare
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,6 +55,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -79,6 +86,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.slap.stickers.data.PackBackupManager
+import app.slap.stickers.media.WhatsAppConstraints
 import app.slap.stickers.model.PackType
 import app.slap.stickers.model.StickerItem
 import app.slap.stickers.model.StickerPack
@@ -119,6 +127,8 @@ fun PackDetailScreen(
 
     var showEditPackDialog by remember { mutableStateOf(false) }
     var actionSticker by remember { mutableStateOf<StickerItem?>(null) }
+    var showBulkSheet by remember { mutableStateOf(false) }
+    var selectedBulkMode by remember { mutableStateOf(BulkImportMode.SMART_CUTOUT_STROKE) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -149,6 +159,52 @@ fun PackDetailScreen(
     ) { uri ->
         if (uri != null && pack != null) {
             viewModel.updateTrayIconFromUri(pack.id, uri)
+        }
+    }
+
+    val multiBulkPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(
+            maxItems = WhatsAppConstraints.MAX_STICKERS_PER_PACK
+        )
+    ) { uris ->
+        if (uris.isNotEmpty() && pack != null) {
+            viewModel.bulkImportPhotos(pack.id, uris, selectedBulkMode)
+        }
+    }
+
+    val singleBulkPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null && pack != null) {
+            viewModel.bulkImportPhotos(pack.id, listOf(uri), selectedBulkMode)
+        }
+    }
+
+    fun launchBulkPhotoPicker(mode: BulkImportMode) {
+        val slots = state.remainingSlots
+        if (slots <= 0) {
+            scope.launch { snackbarHostState.showSnackbar("Pack is full (30/30).") }
+            return
+        }
+        selectedBulkMode = mode
+        try {
+            if (slots == 1) {
+                singleBulkPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            } else {
+                val safeMax = computeBulkPickerMaxItems(slots)
+                multiBulkPicker.launch(
+                    PickVisualMediaRequest.Builder()
+                        .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        .setMaxItems(safeMax)
+                        .build()
+                )
+            }
+        } catch (_: ActivityNotFoundException) {
+            scope.launch {
+                snackbarHostState.showSnackbar("No photo picker available on this device.")
+            }
         }
     }
 
@@ -369,6 +425,51 @@ fun PackDetailScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
                 HorizontalDivider(color = SlapColors.Hairline, thickness = 1.dp)
+
+                state.bulkImportProgress?.let { progress ->
+                    val fraction = if (progress.total > 0) {
+                        (progress.current.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SlapColors.Deck)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+                        ) {
+                            Text(
+                                text = "Adding ${progress.current} / ${progress.total}...",
+                                style = SlapTabularStyle,
+                                color = SlapColors.InkPrimary
+                            )
+                            TextButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.cancelBulkImport()
+                                }
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    style = SlapTypography.labelLarge,
+                                    color = SlapColors.SignalRed
+                                )
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            color = SlapColors.AcidLime,
+                            trackColor = SlapColors.Hairline,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                        )
+                    }
+                }
             }
         },
         bottomBar = {
@@ -380,19 +481,20 @@ fun PackDetailScreen(
             ) {
                 HorizontalDivider(color = SlapColors.Hairline, thickness = 1.dp)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    // + Add Sticker
+                    val canAddMore = state.remainingSlots > 0 && !state.isBulkImporting
+                    // + Add Sticker (compact "+ Add" on static packs so Bulk fits cleanly)
                     Button(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onAddSticker(pack.type)
                         },
-                        enabled = pack.stickers.size < 30,
+                        enabled = canAddMore,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SlapColors.Deck,
                             contentColor = SlapColors.InkPrimary,
@@ -400,7 +502,7 @@ fun PackDetailScreen(
                             disabledContentColor = SlapColors.InkMuted
                         ),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        contentPadding = PaddingValues(horizontal = if (pack.isAnimated) 14.dp else 12.dp),
                         modifier = Modifier
                             .height(48.dp)
                             .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
@@ -408,12 +510,12 @@ fun PackDetailScreen(
                         Icon(
                             imageVector = Icons.Rounded.Add,
                             contentDescription = null,
-                            tint = SlapColors.AcidLime,
+                            tint = if (canAddMore) SlapColors.AcidLime else SlapColors.InkMuted,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Add Sticker",
+                            text = if (pack.isAnimated) "Add Sticker" else "Add",
                             style = SlapTypography.labelLarge,
                             maxLines = 1,
                             softWrap = false,
@@ -421,10 +523,46 @@ fun PackDetailScreen(
                         )
                     }
 
+                    if (!pack.isAnimated) {
+                        Button(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showBulkSheet = true
+                            },
+                            enabled = canAddMore,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SlapColors.Deck,
+                                contentColor = SlapColors.InkPrimary,
+                                disabledContainerColor = SlapColors.Deck,
+                                disabledContentColor = SlapColors.InkMuted
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = "Bulk add photos",
+                                tint = if (canAddMore) SlapColors.AcidLime else SlapColors.InkMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Bulk",
+                                style = SlapTypography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
                     // Primary WhatsApp CTA
-                    val canExport = pack.canAddToWhatsApp
+                    val canExport = pack.canAddToWhatsApp && !state.isBulkImporting
                     val ctaLabel = when {
-                        !canExport -> "Add ${pack.missingStickerCount} more sticker${if (pack.missingStickerCount == 1) "" else "s"}"
+                        !pack.canAddToWhatsApp -> "Add ${pack.missingStickerCount} more"
                         state.syncState == WhatsAppSyncState.SYNCED -> "Added"
                         state.syncState == WhatsAppSyncState.NEEDS_UPDATE -> "Update in WhatsApp"
                         else -> "Add to WhatsApp"
@@ -443,6 +581,7 @@ fun PackDetailScreen(
                             disabledContentColor = SlapColors.InkMuted
                         ),
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -490,6 +629,7 @@ fun PackDetailScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
                         onClick = { onAddSticker(pack.type) },
+                        enabled = !state.isBulkImporting,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SlapColors.AcidLime,
                             contentColor = SlapColors.AcidLimeInk
@@ -499,6 +639,29 @@ fun PackDetailScreen(
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Add Sticker", style = SlapTypography.labelLarge)
+                    }
+                    if (!pack.isAnimated) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showBulkSheet = true
+                            },
+                            enabled = !state.isBulkImporting
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = null,
+                                tint = SlapColors.AcidLime,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Bulk Add Photos",
+                                style = SlapTypography.labelLarge,
+                                color = SlapColors.InkPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -698,6 +861,19 @@ fun PackDetailScreen(
             }
         }
     }
+
+    if (showBulkSheet && !pack.isAnimated) {
+        BulkImportOptionsSheet(
+            remainingSlots = state.remainingSlots,
+            selectedMode = selectedBulkMode,
+            onSelectMode = { selectedBulkMode = it },
+            onDismiss = { showBulkSheet = false },
+            onPickPhotos = { mode ->
+                showBulkSheet = false
+                launchBulkPhotoPicker(mode)
+            }
+        )
+    }
 }
 
 @Composable
@@ -832,4 +1008,165 @@ private fun EditPackInfoDialog(
             }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BulkImportOptionsSheet(
+    remainingSlots: Int,
+    selectedMode: BulkImportMode,
+    onSelectMode: (BulkImportMode) -> Unit,
+    onDismiss: () -> Unit,
+    onPickPhotos: (BulkImportMode) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val haptics = LocalHapticFeedback.current
+    val slotNoun = if (remainingSlots == 1) "photo" else "photos"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SlapColors.Deck,
+        contentColor = SlapColors.InkPrimary,
+        dragHandle = { SlapSheetDragHandle() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "Bulk Add Photos",
+                style = SlapTypography.headlineMedium,
+                color = SlapColors.InkPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Select up to $remainingSlots $slotNoun. Every sticker stays editable afterward.",
+                style = SlapTypography.bodyMedium,
+                color = SlapColors.InkMuted
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            BulkModeOptionRow(
+                title = "Smart Cutout + 8px White Stroke",
+                subtitle = "Auto subject cutout with crisp sticker outline",
+                icon = Icons.Rounded.AutoFixHigh,
+                selected = selectedMode == BulkImportMode.SMART_CUTOUT_STROKE,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelectMode(BulkImportMode.SMART_CUTOUT_STROKE)
+                }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            BulkModeOptionRow(
+                title = "Keep Square",
+                subtitle = "Fit full photo into 512×512 with no cutout",
+                icon = Icons.Rounded.CropSquare,
+                selected = selectedMode == BulkImportMode.KEEP_SQUARE,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelectMode(BulkImportMode.KEEP_SQUARE)
+                }
+            )
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Button(
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onPickPhotos(selectedMode)
+                },
+                enabled = remainingSlots > 0,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SlapColors.AcidLime,
+                    contentColor = SlapColors.AcidLimeInk,
+                    disabledContainerColor = SlapColors.Void,
+                    disabledContentColor = SlapColors.InkMuted
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                Text(
+                    text = if (remainingSlots == 1) "Pick 1 Photo" else "Pick Photos (up to $remainingSlots)",
+                    style = SlapTypography.labelLarge
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun BulkModeOptionRow(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.12f) else SlapColors.Void)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) SlapColors.AcidLime else SlapColors.InkMuted,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = SlapTypography.titleMedium,
+                color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = SlapTypography.bodyMedium,
+                color = SlapColors.InkMuted
+            )
+        }
+    }
+}
+
+internal fun computeBulkPickerMaxItems(
+    remainingSlots: Int,
+    systemMaxLimit: Int = resolveSafePhotoPickerMaxLimit()
+): Int {
+    val upperBound = systemMaxLimit.coerceIn(2, WhatsAppConstraints.MAX_STICKERS_PER_PACK)
+    return remainingSlots.coerceIn(2, upperBound)
+}
+
+private fun resolveSafePhotoPickerMaxLimit(): Int {
+    val supportsPickLimit = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2)
+    if (!supportsPickLimit) {
+        return WhatsAppConstraints.MAX_STICKERS_PER_PACK
+    }
+    return try {
+        MediaStore.getPickImagesMaxLimit().coerceIn(2, WhatsAppConstraints.MAX_STICKERS_PER_PACK)
+    } catch (_: Throwable) {
+        WhatsAppConstraints.MAX_STICKERS_PER_PACK
+    }
 }

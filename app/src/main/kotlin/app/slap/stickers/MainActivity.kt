@@ -3,12 +3,14 @@ package app.slap.stickers
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -35,22 +37,42 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.slap.stickers.ui.components.SlapAlertDialog
 import app.slap.stickers.ui.navigation.SlapNavHost
+import app.slap.stickers.ui.share.ShareImportViewModel
+import app.slap.stickers.ui.share.ShareIntentParser
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTheme
 import app.slap.stickers.ui.theme.SlapTypography
 
 class MainActivity : ComponentActivity() {
+
+    private val shareImportViewModel: ShareImportViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            handleIncomingShareIntent(intent)
+        }
         setContent {
             SlapTheme {
-                SlapNavHost()
+                SlapNavHost(shareImportViewModel = shareImportViewModel)
                 CrashLogDialogHost()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        if (incoming != null && ShareIntentParser.isSupportedShareIntent(incoming)) {
+            shareImportViewModel.ingestIntent(incoming)
         }
     }
 }

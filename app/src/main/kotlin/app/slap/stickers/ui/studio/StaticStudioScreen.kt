@@ -120,10 +120,11 @@ fun StaticStudioScreen(
     stickerId: String?,
     viewModel: StaticStudioViewModel,
     onBack: () -> Unit,
-    onSaved: () -> Unit
+    onSaved: () -> Unit,
+    initialMediaPath: String? = null
 ) {
-    LaunchedEffect(packId, stickerId) {
-        viewModel.initialize(packId, stickerId)
+    LaunchedEffect(packId, stickerId, initialMediaPath) {
+        viewModel.initialize(packId, stickerId, initialMediaPath)
     }
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()

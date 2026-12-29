@@ -27,6 +27,8 @@ object WhatsAppConstraints {
     const val MAX_ANIMATED_DURATION_MS = 10_000L
     const val DEFAULT_ANIMATED_WINDOW_MS = 5_000L
     const val MAX_SOUND_DURATION_MS = 10_000L
+    const val DEFAULT_MIC_LATENCY_TRIM_MS = 120L
+    const val MIN_VOICEOVER_DURATION_MS = 300L
     const val MAX_FILENAME_LENGTH = 128
 
     /**
@@ -134,6 +136,28 @@ object WhatsAppConstraints {
         val newStart = (normStart + deltaMs).coerceIn(0L, maxStart)
         val newEnd = (newStart + span).coerceAtMost(safeTotal)
         return newStart to newEnd
+    }
+
+    /**
+     * Computes a latency-compensated `[startMs, endMs]` trim window for a recorded voiceover clip.
+     * Trims up to [latencyTrimMs] from the front to align recorded audio tightly with the animation
+     * loop while guaranteeing short clips never produce `<= 0ms` or out-of-bounds trim windows.
+     */
+    fun computeVoiceoverLatencyTrimWindow(
+        recordedDurationMs: Long,
+        maxWindowMs: Long = MAX_SOUND_DURATION_MS,
+        latencyTrimMs: Long = DEFAULT_MIC_LATENCY_TRIM_MS,
+        minDurationMs: Long = MIN_VOICEOVER_DURATION_MS
+    ): Pair<Long, Long> {
+        val safeTotal = recordedDurationMs.coerceAtLeast(1L)
+        val safeMaxWindow = maxWindowMs.coerceIn(1L, MAX_SOUND_DURATION_MS).coerceAtMost(safeTotal)
+        val safeMinDur = minDurationMs.coerceIn(1L, safeMaxWindow)
+        val safeLatency = latencyTrimMs.coerceAtLeast(0L)
+        val maxAllowedTrim = (safeTotal - safeMinDur).coerceAtLeast(0L)
+        val appliedTrim = safeLatency.coerceAtMost(maxAllowedTrim)
+        val endMs = (appliedTrim + safeMaxWindow).coerceAtMost(safeTotal)
+        val finalEnd = endMs.coerceAtLeast((appliedTrim + 1L).coerceAtMost(safeTotal))
+        return appliedTrim to finalEnd
     }
 
     /**

@@ -3,9 +3,7 @@ package app.slap.stickers.ui.studio
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.net.Uri
-import android.os.Build
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +11,7 @@ import app.slap.stickers.SlapApplication
 import app.slap.stickers.media.AudioPlaybackState
 import app.slap.stickers.media.AudioPreviewPlayer
 import app.slap.stickers.media.AudioRecorderController
+import app.slap.stickers.media.BitmapDecodeUtils
 import app.slap.stickers.media.BrushStroke
 import app.slap.stickers.media.CutoutResult
 import app.slap.stickers.media.MediaEncoder
@@ -38,7 +37,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
-import kotlin.math.max
 
 enum class StaticBrushTool {
     NONE,
@@ -108,6 +106,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     private var cutoutJob: Job? = null
     private var masterAudioJob: Job? = null
     private var existingPersistedAudioFile: File? = null
+    private var lastInitialMediaPath: String? = null
 
     init {
         viewModelScope.launch {
@@ -155,11 +154,26 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun initialize(packId: String, stickerId: String?) {
-        if (_uiState.value.packId == packId && _uiState.value.editingStickerId == stickerId && _uiState.value.sourceBitmap != null) {
+    fun initialize(packId: String, stickerId: String?, initialMediaPath: String? = null) {
+        val sameTarget = _uiState.value.packId == packId &&
+            _uiState.value.editingStickerId == stickerId &&
+            lastInitialMediaPath == initialMediaPath &&
+            _uiState.value.sourceBitmap != null
+        if (sameTarget) {
             return
         }
         _uiState.update { it.copy(packId = packId, editingStickerId = stickerId) }
+
+        if (stickerId == null && !initialMediaPath.isNullOrBlank()) {
+            lastInitialMediaPath = initialMediaPath
+            val file = File(initialMediaPath)
+            if (file.exists() && file.isFile) {
+                loadImageFromFile(file)
+            } else {
+                _uiState.update { it.copy(statusMessage = "Shared photo could not be found.") }
+            }
+            return
+        }
 
         if (stickerId != null) {
             val pack = repository.getPackById(packId)
@@ -253,25 +267,12 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         cutoutJob = null
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val decoded = decodeSampledBitmap(uri, 1024)
+                val decoded = BitmapDecodeUtils.decodeSampledOrientedBitmap(getApplication(), uri, maxDim = 1024)
                 if (decoded == null) {
                     _uiState.update { it.copy(statusMessage = "Unable to decode selected image.") }
                     return@launch
                 }
-                _uiState.update {
-                    it.copy(
-                        sourceBitmap = decoded,
-                        cutoutMask = null,
-                        cutoutMode = CutoutMode.ORIGINAL,
-                        isRunningCutout = false,
-                        brushStrokes = emptyList(),
-                        redoStrokes = emptyList(),
-                        activeStroke = null,
-                        outlineWidthPx = 8f,
-                        statusMessage = null
-                    )
-                }
-                schedulePreviewRender(debounceMs = 0L)
+                applyDecodedSourceBitmap(decoded)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _uiState.update {
@@ -281,36 +282,41 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun decodeSampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
-        val resolver = getApplication<Application>().contentResolver
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val source = ImageDecoder.createSource(resolver, uri)
-            return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val w = info.size.width.coerceAtLeast(1)
-                val h = info.size.height.coerceAtLeast(1)
-                val longest = max(w, h)
-                if (longest > maxDim) {
-                    val scale = maxDim.toFloat() / longest.toFloat()
-                    decoder.setTargetSize(
-                        (w * scale).toInt().coerceAtLeast(1),
-                        (h * scale).toInt().coerceAtLeast(1)
-                    )
+    fun loadImageFromFile(file: File) {
+        cutoutJob?.cancel()
+        cutoutJob = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val decoded = BitmapDecodeUtils.decodeSampledOrientedBitmap(file, maxDim = 1024)
+                if (decoded == null) {
+                    _uiState.update { it.copy(statusMessage = "Unable to decode shared image.") }
+                    return@launch
+                }
+                applyDecodedSourceBitmap(decoded)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                _uiState.update {
+                    it.copy(statusMessage = "Could not load shared photo: ${t.localizedMessage ?: t.javaClass.simpleName}")
                 }
             }
         }
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-        val maxSide = max(opts.outWidth, opts.outHeight).coerceAtLeast(1)
-        var sampleSize = 1
-        while (maxSide / (sampleSize * 2) >= maxDim) {
-            sampleSize *= 2
+    }
+
+    private fun applyDecodedSourceBitmap(decoded: Bitmap) {
+        _uiState.update {
+            it.copy(
+                sourceBitmap = decoded,
+                cutoutMask = null,
+                cutoutMode = CutoutMode.ORIGINAL,
+                isRunningCutout = false,
+                brushStrokes = emptyList(),
+                redoStrokes = emptyList(),
+                activeStroke = null,
+                outlineWidthPx = 8f,
+                statusMessage = null
+            )
         }
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+        schedulePreviewRender(debounceMs = 0L)
     }
 
     fun cycleCanvasBackground() {

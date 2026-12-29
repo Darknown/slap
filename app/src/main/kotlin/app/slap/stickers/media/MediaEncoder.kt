@@ -20,6 +20,7 @@ import com.antonkarpenko.ffmpegkit.FFprobeKit
 import com.antonkarpenko.ffmpegkit.ReturnCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -54,6 +55,7 @@ data class OpusEncodeResult(
 
 object MediaEncoder {
     private const val TAG = "MediaEncoder"
+    const val FILMSTRIP_THUMB_MAX_PX = 144
 
     fun workDir(context: Context): File = File(context.cacheDir, "slap_work").apply { mkdirs() }
 
@@ -501,38 +503,178 @@ object MediaEncoder {
         }
     }
 
+    /**
+     * Lightweight pure-Kotlin RIFF/VP8X/ANIM header check to identify animated WebP files
+     * without invoking native decoders.
+     */
+    fun isAnimatedWebpFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        val fileLen = file.length()
+        if (fileLen < 20L) return false
+        return try {
+            val maxRead = min(fileLen, 4096L).toInt()
+            val header = ByteArray(maxRead)
+            val bytesRead = file.inputStream().use { input ->
+                var total = 0
+                while (total < maxRead) {
+                    val n = input.read(header, total, maxRead - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                total
+            }
+            if (bytesRead < 20) return false
+            if (header[0] != 'R'.code.toByte() || header[1] != 'I'.code.toByte() ||
+                header[2] != 'F'.code.toByte() || header[3] != 'F'.code.toByte()
+            ) return false
+            if (header[8] != 'W'.code.toByte() || header[9] != 'E'.code.toByte() ||
+                header[10] != 'B'.code.toByte() || header[11] != 'P'.code.toByte()
+            ) return false
+
+            var offset = 12
+            while (offset + 8 <= bytesRead) {
+                val c0 = header[offset].toInt().toChar()
+                val c1 = header[offset + 1].toInt().toChar()
+                val c2 = header[offset + 2].toInt().toChar()
+                val c3 = header[offset + 3].toInt().toChar()
+                val chunkSize = (header[offset + 4].toInt() and 0xFF) or
+                    ((header[offset + 5].toInt() and 0xFF) shl 8) or
+                    ((header[offset + 6].toInt() and 0xFF) shl 16) or
+                    ((header[offset + 7].toInt() and 0xFF) shl 24)
+                if (c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'X') {
+                    if (chunkSize >= 10 && offset + 8 < bytesRead) {
+                        val flags = header[offset + 8].toInt() and 0xFF
+                        if ((flags and 0x02) != 0) return true
+                    }
+                } else if (c0 == 'A' && c1 == 'N' && c2 == 'I' && c3 == 'M') {
+                    return true
+                }
+                if (chunkSize < 0) break
+                val paddedSize = chunkSize.toLong() + (chunkSize.toLong() and 1L)
+                val nextOffset = offset.toLong() + 8L + paddedSize
+                if (nextOffset <= offset.toLong() || nextOffset > bytesRead.toLong()) break
+                offset = nextOffset.toInt()
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Computes monotonic midpoint sample timestamps in microseconds strictly before EOF
+     * so every filmstrip slot aligns with its visual cell and never drops the final frame.
+     */
+    fun computeFilmstripSampleTimesUs(durationMs: Long, count: Int = 8): List<Long> {
+        if (count <= 0) return emptyList()
+        val safeCount = count.coerceIn(1, 12)
+        val safeDurMs = durationMs.coerceAtLeast(300L)
+        val maxSampleMs = (safeDurMs - 16L).coerceAtLeast(0L)
+        return List(safeCount) { i ->
+            val sampleMs = ((safeDurMs * (i + 0.5)) / safeCount)
+                .toLong()
+                .coerceIn(0L, maxSampleMs)
+            sampleMs * 1000L
+        }
+    }
+
+    /**
+     * Downsamples an oversized filmstrip frame proportionally to at most [maxDimPx] on both axes
+     * (preventing API 26 full-resolution OOMs) and recycles [source] iff a scaled copy is allocated.
+     */
+    fun downsampleFilmstripFrame(
+        source: Bitmap,
+        maxDimPx: Int = FILMSTRIP_THUMB_MAX_PX
+    ): Bitmap {
+        val safeMax = maxDimPx.coerceAtLeast(16)
+        val srcW = source.width
+        val srcH = source.height
+        if (srcW <= 0 || srcH <= 0 || (srcW <= safeMax && srcH <= safeMax)) {
+            return source
+        }
+        val scale = min(safeMax.toFloat() / srcW.toFloat(), safeMax.toFloat() / srcH.toFloat())
+        val targetW = (srcW * scale).toInt().coerceIn(1, safeMax)
+        val targetH = (srcH * scale).toInt().coerceIn(1, safeMax)
+        val scaled = Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        if (scaled !== source && !source.isRecycled) {
+            source.recycle()
+        }
+        return scaled
+    }
+
     suspend fun extractFilmstripThumbnails(
         file: File,
         durationMs: Long,
         count: Int = 8
     ): List<Bitmap> = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        if (count <= 0 || !file.exists() || !file.isFile) {
+            return@withContext emptyList()
+        }
+        val sampleTimesUs = computeFilmstripSampleTimesUs(durationMs, count)
+        if (sampleTimesUs.isEmpty()) return@withContext emptyList()
+
+        val safeDuration = durationMs.coerceAtLeast(300L)
+        val primaryOption = if (safeDuration <= 6_000L) {
+            MediaMetadataRetriever.OPTION_CLOSEST
+        } else {
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+        }
         val results = mutableListOf<Bitmap>()
         val retriever = MediaMetadataRetriever()
         try {
+            coroutineContext.ensureActive()
             retriever.setDataSource(file.absolutePath)
-            val safeDuration = durationMs.coerceAtLeast(300L)
-            for (i in 0 until count) {
-                val fraction = if (count <= 1) 0f else i.toFloat() / (count - 1).toFloat()
-                val timeUs = (safeDuration * fraction * 1000f).toLong()
-                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 144)
+            for (timeUs in sampleTimesUs) {
+                coroutineContext.ensureActive()
+                var rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        timeUs,
+                        primaryOption,
+                        FILMSTRIP_THUMB_MAX_PX,
+                        FILMSTRIP_THUMB_MAX_PX
+                    )
                 } else {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    retriever.getFrameAtTime(timeUs, primaryOption)
                 }
-                if (frame != null) {
-                    results.add(frame)
+                if (rawFrame == null && primaryOption != MediaMetadataRetriever.OPTION_CLOSEST) {
+                    coroutineContext.ensureActive()
+                    rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST,
+                            FILMSTRIP_THUMB_MAX_PX,
+                            FILMSTRIP_THUMB_MAX_PX
+                        )
+                    } else {
+                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    }
+                }
+                if (rawFrame != null) {
+                    results.add(downsampleFilmstripFrame(rawFrame, FILMSTRIP_THUMB_MAX_PX))
                 }
             }
+            results
         } catch (t: Throwable) {
-            if (t is CancellationException) throw t
+            if (t is CancellationException) {
+                results.forEach { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                results.clear()
+                throw t
+            }
             Log.w(TAG, "Filmstrip extraction skipped for ${file.name}", t)
+            results.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            results.clear()
+            emptyList()
         } finally {
             try {
                 retriever.release()
             } catch (_: Throwable) {
             }
         }
-        results
     }
 
     suspend fun extractSingleFrame(file: File, timeMs: Long): Bitmap? = withContext(Dispatchers.IO) {

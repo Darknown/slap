@@ -29,12 +29,14 @@
 Most sticker apps bury basic tools under full-screen ads, watermarks, and weekly subscriptions. SLAP is built as a fast, dark pocket studio that stays out of your way and works completely offline.
 
 - **Zero ads, zero subscriptions, 100% offline.** No accounts, no analytics, no network calls required to create or export packs.
+- **Share straight from Gallery, Files, or other apps.** Use Android's share sheet to send photos, GIFs, or videos directly into SLAP, then choose **Open in Studio** or **Quick Add** into an existing or new pack.
 - **Static and animated sticker packs.** Automatically fits WhatsApp's exact `512x512` WebP limits (`<= 100 KB` static, `<= 500 KB` animated, `96x96` tray icon) with automatic quality and frame-rate stepping.
-- **Official WhatsApp `.opus` sound stickers.** Record voice right in the editor, import any local audio file, scrub to pick the exact `<= 10s` window, and apply 1-tap `Chipmunk`, `Deep`, or `Bass Boost` FX.
+- **Bulk multi-photo import for static packs.** Pick up to 30 photos at once, choose **Smart Cutout** with an 8px white stroke or **Keep Square**, and edit any imported sticker later.
+- **Official WhatsApp `.opus` sound stickers with synced voiceover.** Record voice with a haptic 3-2-1 countdown that loops the animated preview from Frame 1 with automatic mic latency trim, import any local audio file, scrub to pick the exact `<= 10s` window, and apply 1-tap `Chipmunk`, `Deep`, or `Bass Boost` FX.
 - **On-device ML Kit smart cutout and shape crops.** One-tap subject isolation, `Circle` and `Rounded Square` presets, manual Erase and Restore brushes with Undo/Redo, adjustable outlines, and draggable meme text.
-- **Motion controls for animated clips.** Dual-handle timeline trimmer, First Frame marker, `0.5x / 1x / 1.5x / 2x` speed options, plus `Reverse` and `Boomerang` loops.
+- **Filmstrip timeline trimmer and motion controls.** Visual video frame thumbnails behind the trim handles, live playhead, First Frame marker, `0.5x / 1x / 1.5x / 2x` speed options, plus `Reverse` and `Boomerang` loops.
 - **Emoji tagging and live chat previews.** Tag 1 to 3 emojis per sticker for WhatsApp search, and toggle between WhatsApp Dark, WhatsApp Light, and Alpha backgrounds while editing.
-- **Pack backup and sharing.** Export or import entire packs as `.zip` archives, edit saved stickers in place, and send packs to WhatsApp in 1 tap.
+- **Import `.wastickers`, `.stickify`, and `.zip` packs.** Migrate existing sticker packs from `.wastickers` or `.stickify` archives, back up or restore SLAP packs as `.zip` files, edit saved stickers in place, and send packs to WhatsApp in 1 tap.
 
 ## How to Install (Android 8.0+, arm64-v8a)
 

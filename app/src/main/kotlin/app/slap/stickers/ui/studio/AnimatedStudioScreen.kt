@@ -11,6 +11,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -68,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +81,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -89,9 +96,12 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -120,9 +130,11 @@ import app.slap.stickers.ui.components.formatTimecode
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTabularStyle
 import app.slap.stickers.ui.theme.SlapTypography
+import app.slap.stickers.ui.theme.SpaceGroteskFamily
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
@@ -135,10 +147,11 @@ fun AnimatedStudioScreen(
     stickerId: String?,
     viewModel: AnimatedStudioViewModel,
     onBack: () -> Unit,
-    onSaved: () -> Unit
+    onSaved: () -> Unit,
+    initialMediaPath: String? = null
 ) {
-    LaunchedEffect(packId, stickerId) {
-        viewModel.initialize(packId, stickerId)
+    LaunchedEffect(packId, stickerId, initialMediaPath) {
+        viewModel.initialize(packId, stickerId, initialMediaPath)
     }
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -149,6 +162,7 @@ fun AnimatedStudioScreen(
     var showEmojiSheet by remember { mutableStateOf(false) }
     var pendingAutoRecord by remember { mutableStateOf(false) }
     var mediaBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    var previewPlayheadMs by remember { mutableStateOf<Long?>(null) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -158,10 +172,29 @@ fun AnimatedStudioScreen(
         }
     }
 
+    LaunchedEffect(state.voiceCountdownRemaining) {
+        if (state.voiceCountdownRemaining != null) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    LaunchedEffect(state.isRecording, state.recordingSyncedWithPreview) {
+        if (state.isRecording && state.recordingSyncedWithPreview) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+
+    LaunchedEffect(state.isSyncedPreviewPlaying) {
+        if (!state.isSyncedPreviewPlaying) {
+            previewPlayheadMs = null
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
+                viewModel.cancelVoiceCountdown()
                 viewModel.stopVoiceRecording()
                 viewModel.stopSyncedPreview()
                 viewModel.stopAudioPreview()
@@ -170,6 +203,7 @@ fun AnimatedStudioScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.cancelVoiceCountdown()
             viewModel.stopVoiceRecording()
             viewModel.stopSyncedPreview()
             viewModel.stopAudioPreview()
@@ -201,7 +235,7 @@ fun AnimatedStudioScreen(
             if (autoStart) {
                 viewModel.startVoiceRecording()
             } else {
-                viewModel.showMessage("Microphone ready — tap Record to start.")
+                viewModel.showMessage("Microphone ready. Tap Record to start.")
             }
         } else {
             viewModel.showMessage("Microphone permission denied.")
@@ -240,6 +274,7 @@ fun AnimatedStudioScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
                 IconButton(onClick = {
+                    viewModel.cancelVoiceCountdown()
                     viewModel.stopVoiceRecording()
                     viewModel.stopSyncedPreview()
                     onBack()
@@ -257,11 +292,18 @@ fun AnimatedStudioScreen(
                     modifier = Modifier.weight(1f)
                 )
 
-                IconButton(onClick = ::launchMediaPicker) {
+                IconButton(
+                    onClick = ::launchMediaPicker,
+                    enabled = !state.isSaving && !state.isCountdownActive && !state.isRecording
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.VideoLibrary,
                         contentDescription = "Import video or GIF",
-                        tint = SlapColors.InkPrimary
+                        tint = if (state.isSaving || state.isCountdownActive || state.isRecording) {
+                            SlapColors.InkMuted
+                        } else {
+                            SlapColors.InkPrimary
+                        }
                     )
                 }
 
@@ -272,7 +314,7 @@ fun AnimatedStudioScreen(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.saveAnimatedSticker(onSaved)
                     },
-                    enabled = state.sourceFile != null && !state.isSaving,
+                    enabled = state.sourceFile != null && !state.isSaving && !state.isCountdownActive,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SlapColors.AcidLime,
                         contentColor = SlapColors.AcidLimeInk,
@@ -367,29 +409,43 @@ fun AnimatedStudioScreen(
                                 .clip(RoundedCornerShape(clipCornerDp))
                         ) {
                             if (state.isGifSource) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context).data(srcFile).build(),
-                                    contentDescription = "Animated sticker preview",
-                                    contentScale = if (state.frameFitMode == FrameFitMode.SQUARE_CROP) {
-                                        ContentScale.Crop
-                                    } else {
-                                        ContentScale.Fit
-                                    },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else if (state.isSyncedPreviewPlaying) {
+                                key(state.previewRestartToken) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context).data(srcFile).build(),
+                                        contentDescription = "Animated sticker preview",
+                                        contentScale = if (state.frameFitMode == FrameFitMode.SQUARE_CROP) {
+                                            ContentScale.Crop
+                                        } else {
+                                            ContentScale.Fit
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            } else if (state.isSyncedPreviewPlaying || state.isCountdownActive) {
                                 val usingMasteredAudioInPreview =
                                     state.soundMode == AnimatedSoundMode.ORIGINAL &&
                                         (state.audioFx != AudioFxPreset.NORMAL || state.loopMode != LoopMode.NORMAL) &&
                                         state.masteredOpusFile != null &&
                                         !state.isMasteringAudio
+                                val initialPositionMs = if (state.loopMode == LoopMode.NORMAL) {
+                                    (state.firstFrameMs - state.trimStartMs).coerceAtLeast(0L)
+                                } else {
+                                    0L
+                                }
                                 SyncedVideoPreview(
                                     file = srcFile,
                                     startMs = state.trimStartMs,
                                     endMs = state.trimEndMs,
                                     playbackSpeed = state.playbackSpeed,
                                     squareCrop = state.frameFitMode == FrameFitMode.SQUARE_CROP,
-                                    muteOriginalAudio = state.soundMode != AnimatedSoundMode.ORIGINAL || usingMasteredAudioInPreview,
+                                    muteOriginalAudio = state.isRecording ||
+                                        state.isCountdownActive ||
+                                        state.soundMode != AnimatedSoundMode.ORIGINAL ||
+                                        usingMasteredAudioInPreview,
+                                    playWhenReady = state.isSyncedPreviewPlaying && !state.isCountdownActive,
+                                    initialPositionMs = initialPositionMs,
+                                    restartToken = state.previewRestartToken,
+                                    onPlaybackPositionMs = { posMs -> previewPlayheadMs = posMs },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
@@ -434,39 +490,41 @@ fun AnimatedStudioScreen(
                             }
                         }
 
-                        // Live Synced Preview Play/Stop Button anchored bottom-start
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(10.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (state.isSyncedPreviewPlaying) SlapColors.AcidLime else SlapColors.Void.copy(alpha = 0.84f)
+                        // Live Synced Preview Play/Stop Button anchored bottom-start (hidden during countdown/recording)
+                        if (!state.isCountdownActive && !state.isRecording) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (state.isSyncedPreviewPlaying) SlapColors.AcidLime else SlapColors.Void.copy(alpha = 0.84f)
+                                    )
+                                    .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.toggleSyncedPreview()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (state.isSyncedPreviewPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = "Synced preview",
+                                    tint = if (state.isSyncedPreviewPlaying) SlapColors.AcidLimeInk else SlapColors.AcidLime,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.toggleSyncedPreview()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (state.isSyncedPreviewPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                contentDescription = "Synced preview",
-                                tint = if (state.isSyncedPreviewPlaying) SlapColors.AcidLimeInk else SlapColors.AcidLime,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (state.isSyncedPreviewPlaying) "Stop" else "Preview",
-                                style = SlapTypography.labelLarge,
-                                color = if (state.isSyncedPreviewPlaying) SlapColors.AcidLimeInk else SlapColors.InkPrimary
-                            )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (state.isSyncedPreviewPlaying) "Stop" else "Preview",
+                                    style = SlapTypography.labelLarge,
+                                    color = if (state.isSyncedPreviewPlaying) SlapColors.AcidLimeInk else SlapColors.InkPrimary
+                                )
+                            }
                         }
 
                         // Subtle badge when Reverse or Boomerang is active
-                        if (!state.isExistingAnimatedWebp && state.loopMode != LoopMode.NORMAL) {
+                        if (!state.isExistingAnimatedWebp && state.loopMode != LoopMode.NORMAL && !state.isCountdownActive) {
                             val badgeText = when (state.loopMode) {
                                 LoopMode.REVERSE -> "Reverse on export"
                                 LoopMode.BOOMERANG -> "Boomerang on export"
@@ -486,6 +544,55 @@ fun AnimatedStudioScreen(
                                     style = SlapTypography.labelSmall,
                                     color = SlapColors.AcidLime
                                 )
+                            }
+                        }
+                    }
+
+                    // 3 -> 2 -> 1 Synced Voiceover Countdown Overlay
+                    state.voiceCountdownRemaining?.let { beat ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(SlapColors.Void.copy(alpha = 0.78f))
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = beat.toString(),
+                                    style = TextStyle(
+                                        fontFamily = SpaceGroteskFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 72.sp,
+                                        lineHeight = 76.sp,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = SlapColors.AcidLime
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Get ready · ${formatMs(state.voiceoverMaxDurationMs)}",
+                                    style = SlapTabularStyle,
+                                    color = SlapColors.InkMuted
+                                )
+                                Spacer(modifier = Modifier.height(18.dp))
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(SlapColors.Deck)
+                                        .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            viewModel.cancelVoiceCountdown()
+                                        }
+                                        .padding(horizontal = 18.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        style = SlapTypography.labelLarge,
+                                        color = SlapColors.InkPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -519,7 +626,8 @@ fun AnimatedStudioScreen(
             ) {
                 AnimatedStudioTab.entries.forEach { tab ->
                     val selected = state.activeTab == tab
-                    val showSoundDot = tab == AnimatedStudioTab.SOUND && (state.isRecording || state.hasAttachedSound)
+                    val showSoundDot = tab == AnimatedStudioTab.SOUND &&
+                        (state.isRecording || state.isCountdownActive || state.hasAttachedSound)
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -583,6 +691,7 @@ fun AnimatedStudioScreen(
                         } else {
                             AnimatedTrimPanel(
                                 state = state,
+                                playheadMs = previewPlayheadMs,
                                 onTrimChanged = viewModel::updateTrimRange,
                                 onFirstFrameChanged = viewModel::setFirstFrameMs,
                                 onSpeedSelect = {
@@ -651,6 +760,7 @@ fun AnimatedStudioScreen(
                             }
                         },
                         onStopRecord = viewModel::stopVoiceRecording,
+                        onCancelCountdown = viewModel::cancelVoiceCountdown,
                         onClearCustomAudio = viewModel::clearCustomAudio
                     )
                 }
@@ -711,11 +821,17 @@ private fun SyncedVideoPreview(
     playbackSpeed: PlaybackSpeed,
     squareCrop: Boolean,
     muteOriginalAudio: Boolean,
+    playWhenReady: Boolean = true,
+    initialPositionMs: Long = 0L,
+    restartToken: Int = 0,
+    onPlaybackPositionMs: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val safeStart = startMs.coerceAtLeast(0L)
     val safeEnd = endMs.coerceAtLeast(safeStart + 100L)
+    val safeInitialPos = initialPositionMs.coerceIn(0L, (safeEnd - safeStart - 16L).coerceAtLeast(0L))
+    val currentOnPosition by rememberUpdatedState(onPlaybackPositionMs)
 
     val player = remember(file.absolutePath, safeStart, safeEnd) {
         try {
@@ -733,8 +849,9 @@ private fun SyncedVideoPreview(
                 repeatMode = Player.REPEAT_MODE_ALL
                 volume = if (muteOriginalAudio) 0f else 1f
                 setPlaybackSpeed(playbackSpeed.factor.toFloat())
+                seekTo(safeInitialPos)
                 prepare()
-                playWhenReady = true
+                this.playWhenReady = playWhenReady
             }
         } catch (_: Throwable) {
             null
@@ -762,6 +879,36 @@ private fun SyncedVideoPreview(
     LaunchedEffect(player, playbackSpeed) {
         try {
             player.setPlaybackSpeed(playbackSpeed.factor.toFloat())
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+        }
+    }
+
+    LaunchedEffect(player, playWhenReady, restartToken, safeInitialPos) {
+        try {
+            if (playWhenReady) {
+                player.seekTo(safeInitialPos)
+                player.playWhenReady = true
+                player.play()
+            } else {
+                player.playWhenReady = false
+                player.pause()
+                player.seekTo(safeInitialPos)
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+        }
+    }
+
+    LaunchedEffect(player, playWhenReady, safeStart, safeEnd) {
+        if (!playWhenReady) return@LaunchedEffect
+        try {
+            while (true) {
+                val pos = (safeStart + player.currentPosition.coerceAtLeast(0L))
+                    .coerceIn(safeStart, safeEnd)
+                currentOnPosition(pos)
+                delay(50L)
+            }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
         }
@@ -809,6 +956,7 @@ private fun SyncedVideoPreview(
 @Composable
 private fun AnimatedTrimPanel(
     state: AnimatedStudioUiState,
+    playheadMs: Long? = null,
     onTrimChanged: (Long, Long) -> Unit,
     onFirstFrameChanged: (Long) -> Unit,
     onSpeedSelect: (PlaybackSpeed) -> Unit,
@@ -828,6 +976,11 @@ private fun AnimatedTrimPanel(
     val startFrac = (clampedStart.toFloat() / safeDuration).coerceIn(0f, 1f)
     val endFrac = (clampedEnd.toFloat() / safeDuration).coerceIn(startFrac, 1f)
     val firstFrac = (clampedFirst.toFloat() / safeDuration).coerceIn(startFrac, endFrac)
+    val playheadFrac = if (playheadMs != null && state.isSyncedPreviewPlaying) {
+        (playheadMs.toFloat() / safeDuration).coerceIn(startFrac, endFrac)
+    } else {
+        null
+    }
 
     // Keep live trim state readable inside pointerInput without restarting drags mid-gesture!
     val currentStart by rememberUpdatedState(clampedStart)
@@ -857,7 +1010,7 @@ private fun AnimatedTrimPanel(
             )
         }
 
-        // Filmstrip + Dual-Handle Trimmer + Center Window Pan + First Frame Marker
+        // Filmstrip + Loading Shimmer / GIF Tick Grid + Dual-Handle Trimmer + Playhead + Frame 1 Marker
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -877,6 +1030,31 @@ private fun AnimatedTrimPanel(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
+                        )
+                    }
+                }
+            } else if (state.isLoadingFilmstrip) {
+                val shimmerTransition = rememberInfiniteTransition(label = "filmstrip_shimmer")
+                val shimmerAlpha by shimmerTransition.animateFloat(
+                    initialValue = 0.35f,
+                    targetValue = 0.8f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 700),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "filmstrip_shimmer_alpha"
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    repeat(8) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .alpha(shimmerAlpha)
+                                .background(SlapColors.SurfaceElevated)
                         )
                     }
                 }
@@ -942,6 +1120,24 @@ private fun AnimatedTrimPanel(
                         )
                     }
             ) {
+                // Clean subtle tick grid when rendering GIF or when filmstrip thumbnails are unavailable
+                if (state.filmstripFrames.isEmpty() && !state.isLoadingFilmstrip) {
+                    val tickCount = 16
+                    val tickStroke = 1.dp.toPx()
+                    for (i in 1 until tickCount) {
+                        val x = (size.width * i) / tickCount.toFloat()
+                        val isMajor = i % 4 == 0
+                        val tickH = if (isMajor) size.height * 0.42f else size.height * 0.22f
+                        val topY = (size.height - tickH) / 2f
+                        drawLine(
+                            color = if (isMajor) SlapColors.BorderSubtle else SlapColors.Hairline,
+                            start = Offset(x, topY),
+                            end = Offset(x, topY + tickH),
+                            strokeWidth = tickStroke
+                        )
+                    }
+                }
+
                 val leftX = startFrac * size.width
                 val rightX = endFrac * size.width
                 val firstX = firstFrac * size.width
@@ -966,19 +1162,39 @@ private fun AnimatedTrimPanel(
                 )
 
                 val handleW = 10.dp.toPx()
+                val leftHandleX = (leftX - handleW / 2f).coerceIn(0f, size.width - handleW)
+                val rightHandleX = (rightX - handleW / 2f).coerceIn(0f, size.width - handleW)
                 drawRoundRect(
                     color = SlapColors.AcidLime,
-                    topLeft = Offset((leftX - handleW / 2f).coerceIn(0f, size.width - handleW), 0f),
+                    topLeft = Offset(leftHandleX, 0f),
                     size = Size(handleW, size.height),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
                 drawRoundRect(
                     color = SlapColors.AcidLime,
-                    topLeft = Offset((rightX - handleW / 2f).coerceIn(0f, size.width - handleW), 0f),
+                    topLeft = Offset(rightHandleX, 0f),
                     size = Size(handleW, size.height),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
 
+                // Tactile grip ticks on left/right trim handles
+                val gripStroke = 1.5.dp.toPx()
+                val gripHalfH = 7.dp.toPx()
+                val midY = size.height / 2f
+                drawLine(
+                    color = SlapColors.AcidLimeInk,
+                    start = Offset(leftHandleX + handleW / 2f, midY - gripHalfH),
+                    end = Offset(leftHandleX + handleW / 2f, midY + gripHalfH),
+                    strokeWidth = gripStroke
+                )
+                drawLine(
+                    color = SlapColors.AcidLimeInk,
+                    start = Offset(rightHandleX + handleW / 2f, midY - gripHalfH),
+                    end = Offset(rightHandleX + handleW / 2f, midY + gripHalfH),
+                    strokeWidth = gripStroke
+                )
+
+                // Frame 1 pin (white line + top diamond)
                 drawLine(
                     color = SlapColors.InkPrimary,
                     start = Offset(firstX, 0f),
@@ -994,6 +1210,23 @@ private fun AnimatedTrimPanel(
                     close()
                 }
                 drawPath(diamond, color = SlapColors.InkPrimary)
+
+                // Live playback playhead indicator (#CCFF00 vertical line + bottom dot cap)
+                playheadFrac?.let { frac ->
+                    val playX = (frac * size.width).coerceIn(0f, size.width)
+                    val dotR = 3.5.dp.toPx()
+                    drawLine(
+                        color = SlapColors.AcidLime,
+                        start = Offset(playX, 2.dp.toPx()),
+                        end = Offset(playX, size.height - dotR),
+                        strokeWidth = 2.dp.toPx()
+                    )
+                    drawCircle(
+                        color = SlapColors.AcidLime,
+                        radius = dotR,
+                        center = Offset(playX, size.height - dotR)
+                    )
+                }
             }
         }
 
@@ -1230,6 +1463,7 @@ private fun AnimatedSoundTrackPanel(
     onImportAudio: () -> Unit,
     onStartRecord: () -> Unit,
     onStopRecord: () -> Unit,
+    onCancelCountdown: () -> Unit,
     onClearCustomAudio: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1240,7 +1474,7 @@ private fun AnimatedSoundTrackPanel(
         ) {
             AnimatedSoundMode.entries.forEach { mode ->
                 val selected = state.soundMode == mode
-                val enabled = mode != AnimatedSoundMode.ORIGINAL || state.sourceHasAudio
+                val enabled = !state.isRecording && (mode != AnimatedSoundMode.ORIGINAL || state.sourceHasAudio)
                 val icon = when (mode) {
                     AnimatedSoundMode.ORIGINAL -> Icons.AutoMirrored.Rounded.VolumeUp
                     AnimatedSoundMode.RECORD -> Icons.Rounded.Mic
@@ -1323,7 +1557,7 @@ private fun AnimatedSoundTrackPanel(
                     durationMs = state.customAudioDurationMs,
                     trimStartMs = state.customAudioTrimStartMs,
                     trimEndMs = state.customAudioTrimEndMs,
-                    maxWindowMs = state.audioMaxWindowMs,
+                    maxWindowMs = state.voiceoverMaxDurationMs,
                     isRecording = state.isRecording,
                     recordingElapsedMs = state.recordingElapsedMs,
                     liveRecordingPeaks = state.liveRecordingPeaks,
@@ -1340,7 +1574,9 @@ private fun AnimatedSoundTrackPanel(
                     onImportAudio = onImportAudio,
                     onStartRecord = onStartRecord,
                     onStopRecord = onStopRecord,
-                    onClearAudio = onClearCustomAudio
+                    onClearAudio = onClearCustomAudio,
+                    countdownRemaining = state.voiceCountdownRemaining,
+                    onCancelCountdown = onCancelCountdown
                 )
             }
 
