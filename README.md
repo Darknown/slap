@@ -8,6 +8,9 @@
     <a href="https://github.com/Darknown/slap/releases/latest/download/SLAP.apk">
       <img src="https://img.shields.io/badge/Download_SLAP.apk-Free_%26_Adless-CCFF00?style=for-the-badge&logo=android&logoColor=0A0A0C&labelColor=141418" alt="Download SLAP.apk (Free & Adless)" />
     </a>
+    <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/Darknown/slap">
+      <img src="https://img.shields.io/badge/Get_it_on-Obtainium-24242C?style=for-the-badge&logo=github&logoColor=CCFF00&labelColor=141418" alt="Get it on Obtainium" />
+    </a>
   </p>
   <p>
     <sub><a href="https://github.com/Darknown/slap/releases/latest">All Releases</a></sub>
@@ -43,6 +46,8 @@ Most sticker apps bury basic tools under full-screen ads, watermarks, and weekly
 1. Tap the **Download SLAP.apk** button above on your Android phone.
 2. Open the downloaded `SLAP.apk` file and allow installing unknown apps for your browser or file manager if Android asks.
 3. If Google Play Protect shows a warning for an independent APK, tap **More details** and choose **Install anyway**.
+
+- **Automatic updates:** You can also tap **Get it on Obtainium** above (or paste `https://github.com/Darknown/slap` into Obtainium) to get automatic updates directly from GitHub Releases.
 
 > **Note:** Official WhatsApp sound stickers require Android WhatsApp `2.26.48.10` or newer. Older versions of WhatsApp still import the pack normally without sound.
 
