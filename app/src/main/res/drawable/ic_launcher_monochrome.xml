@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Peeled rounded sticker silhouette with 3 knocked-out rounded soundwave bars (evenOdd) centered in 66% safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M37,24 L71,24 C78.2,24 84,29.8 84,37 L84,65 C84,67.5 82.8,69.5 80.5,71.8 L71.8,80.5 C69.5,82.8 67.5,84 65,84 L37,84 C29.8,84 24,78.2 24,71 L24,37 C24,29.8 29.8,24 37,24 Z M42,44 C40.2,44 38.7,45.5 38.7,47.3 L38.7,60.7 C38.7,62.5 40.2,64 42,64 C43.8,64 45.3,62.5 45.3,60.7 L45.3,47.3 C45.3,45.5 43.8,44 42,44 Z M54,37.5 C52.2,37.5 50.7,39 50.7,40.8 L50.7,67.2 C50.7,69 52.2,70.5 54,70.5 C55.8,70.5 57.3,69 57.3,67.2 L57.3,40.8 C57.3,39 55.8,37.5 54,37.5 Z M66,44 C64.2,44 62.7,45.5 62.7,47.3 L62.7,60.7 C62.7,62.5 64.2,64 66,64 C67.8,64 69.3,62.5 69.3,60.7 L69.3,47.3 C69.3,45.5 67.8,44 66,44 Z" />
+    <!-- Subtle peel-fold highlight triangle cut for Material You depth -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.45"
+        android:pathData="M68,82 C68.5,74.5 74.5,68.5 82,68 L68,82 Z" />
+</vector>
