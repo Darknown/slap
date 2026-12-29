@@ -44,18 +44,26 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
-      - name: Build Release and Debug APKs
+      - name: Build signed Release and Debug APKs
         env:
           SLAP_KEYSTORE_PASSWORD: ${{ secrets.SLAP_KEYSTORE_PASSWORD }}
           SLAP_KEY_ALIAS: ${{ secrets.SLAP_KEY_ALIAS }}
           SLAP_KEY_PASSWORD: ${{ secrets.SLAP_KEY_PASSWORD }}
         run: ./gradlew assembleDebug assembleRelease --stacktrace
 
-      - name: Stage APK filenames
+      - name: Verify APK signature with apksigner
+        shell: bash
+        run: |
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
+          echo "Using apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Stage release APK assets
         shell: bash
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/SLAP-release.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/SLAP.apk
           cp app/build/outputs/apk/debug/app-debug.apk dist/SLAP-debug.apk
           ls -lh dist/
 
@@ -66,32 +74,30 @@ jobs:
           path: dist/*.apk
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Publish public latest GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             TITLE="SLAP ${TAG}"
-            FLAGS="--latest"
           else
-            TAG="latest-main"
-            TITLE="SLAP Latest Build (#${GITHUB_RUN_NUMBER})"
-            FLAGS="--prerelease"
+            TAG="latest"
+            TITLE="SLAP v1.0.0 (Build #${GITHUB_RUN_NUMBER})"
           fi
 
-          NOTES="Automated Android APK build for commit \`${GITHUB_SHA::7}\`.
+          NOTES="Signed Android APK build for commit \`${GITHUB_SHA::7}\` (Android 8.0+, arm64-v8a).
 
-          - **SLAP-release.apk** — Optimized release build (directly installable)
-          - **SLAP-debug.apk** — Debug build with Compose tooling metadata"
+          - **SLAP.apk** (recommended): Optimized, signed release APK ready to install on Android.
+          - **SLAP-debug.apk**: Debug build for local troubleshooting."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/SLAP-release.apk dist/SLAP-debug.apk --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+            gh release upload "$TAG" dist/SLAP.apk dist/SLAP-debug.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest --prerelease=false --draft=false
           else
-            gh release create "$TAG" dist/SLAP-release.apk dist/SLAP-debug.apk \
+            gh release create "$TAG" dist/SLAP.apk dist/SLAP-debug.apk \
               --title "$TITLE" \
               --notes "$NOTES" \
               --target "$GITHUB_SHA" \
-              $FLAGS
+              --latest
           fi

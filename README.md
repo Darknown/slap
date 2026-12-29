@@ -1,24 +1,61 @@
-# SLAP
+<div align="center">
+  <img src="docs/logo.png" alt="SLAP logo" width="100" />
+  <h1>SLAP</h1>
+  <p>
+    A free, completely adless WhatsApp sticker maker for Android. Create static, animated, and sound stickers 100% offline with zero ads, zero paywalls, and zero tracking.
+  </p>
+  <p>
+    <a href="https://github.com/Darknown/slap/releases/latest/download/SLAP.apk">
+      <img src="https://img.shields.io/badge/Download_SLAP.apk-Free_%26_Adless-CCFF00?style=for-the-badge&logo=android&logoColor=0A0A0C&labelColor=141418" alt="Download SLAP.apk (Free & Adless)" />
+    </a>
+  </p>
+  <p>
+    <sub><a href="https://github.com/Darknown/slap/releases/latest">All Releases</a></sub>
+  </p>
+</div>
 
-Fast, completely offline, zero-ad native Android WhatsApp Sticker Maker built with **Kotlin**, **Jetpack Compose**, and **Material 3**.
+<br />
 
-Supports **Static Stickers**, **Animated Stickers**, and official **WhatsApp Sound Stickers** (`.opus` audio attached to static or animated stickers) with 1-tap **Add to WhatsApp** import.
+<div align="center">
+  <img src="docs/screenshots/vault.png" alt="SLAP Pack Vault" width="240" />
+  <img src="docs/screenshots/pack.png" alt="SLAP Pack Detail" width="240" />
+  <img src="docs/screenshots/studio.png" alt="SLAP Sticker Studio" width="240" />
+</div>
 
-## Features
+<br />
 
-- **Pack Vault:** 2-column visual mosaic of local packs (`Static` vs `Animated`), sticker count (`6/30`), and 1-tap **Add to WhatsApp** / **Update** / **Added ✓** status via WhatsApp's official whitelist check.
-- **Pack Detail:** Editable `96×96` tray icon, pack name & author, 3-column sticker grid with inline animation & `.opus` sound playback, and long-press management (reorder, edit, duplicate, tray swap, delete).
-- **Static Sticker Studio:** Android Photo Picker, 1-tap on-device **ML Kit Subject Segmentation** Smart Cutout, Erase/Restore brush with zoomable magnifying loupe & Undo/Redo, outer stroke outline slider (`8px #FFFFFF` default), draggable/pinch-scalable/rotatable meme & clean text overlays, 1-tap chat background preview toggle (WhatsApp Dark / Light / Alpha), and optional voice/audio sound strip.
-- **Animated Sticker Studio:** Video/GIF Photo Picker, dual-handle haptic timeline trimmer (`<= 10.0s`, 5s default) with **First Frame** marker, Square Crop vs Fit with Transparency, corner rounding, pinned meme text overlay, 4-mode Sound Track Strip (**Original Audio**, **Record Voice**, **Import Sound**, **Mute**), and live synced preview.
-- **Automatic WhatsApp Spec Enforcement:**
-  - Static WebP: `512×512`, transparent, `<= 100 KB`
-  - Animated WebP (`libwebp_anim`): `512×512`, `<= 500 KB` via automatic compression loop (`15fps/q75 → 12fps/q60 → 10fps/q45 → 8fps/q30`)
-  - Tray Icon: `96×96`, `<= 50 KB`
-  - Sound Stickers: Mono Ogg Opus (`.opus`), `<= 256 KB`, `<= 10s`, encoded with `loudnorm,aresample=48000:async=1:first_pts=0` to prevent Ogg granule timestamp gaps.
+## Why SLAP
 
-## Build & Install
+Most sticker apps bury basic tools under full-screen ads, watermarks, and weekly subscriptions. SLAP is built as a fast, dark pocket studio that stays out of your way and works completely offline.
+
+- **Zero ads, zero subscriptions, 100% offline.** No accounts, no analytics, no network calls required to create or export packs.
+- **Static and animated sticker packs.** Automatically fits WhatsApp's exact `512x512` WebP limits (`<= 100 KB` static, `<= 500 KB` animated, `96x96` tray icon) with automatic quality and frame-rate stepping.
+- **Official WhatsApp `.opus` sound stickers.** Record voice right in the editor, import any local audio file, scrub to pick the exact `<= 10s` window, and apply 1-tap `Chipmunk`, `Deep`, or `Bass Boost` FX.
+- **On-device ML Kit smart cutout and shape crops.** One-tap subject isolation, `Circle` and `Rounded Square` presets, manual Erase and Restore brushes with Undo/Redo, adjustable outlines, and draggable meme text.
+- **Motion controls for animated clips.** Dual-handle timeline trimmer, First Frame marker, `0.5x / 1x / 1.5x / 2x` speed options, plus `Reverse` and `Boomerang` loops.
+- **Emoji tagging and live chat previews.** Tag 1 to 3 emojis per sticker for WhatsApp search, and toggle between WhatsApp Dark, WhatsApp Light, and Alpha backgrounds while editing.
+- **Pack backup and sharing.** Export or import entire packs as `.zip` archives, edit saved stickers in place, and send packs to WhatsApp in 1 tap.
+
+## How to Install (Android 8.0+, arm64-v8a)
+
+1. Tap the **Download SLAP.apk** button above on your Android phone.
+2. Open the downloaded `SLAP.apk` file and allow installing unknown apps for your browser or file manager if Android asks.
+3. If Google Play Protect shows a warning for an independent APK, tap **More details** and choose **Install anyway**.
+
+> **Note:** Official WhatsApp sound stickers require Android WhatsApp `2.26.48.10` or newer. Older versions of WhatsApp still import the pack normally without sound.
+
+## Build from Source
+
+Requires JDK 21 and Android SDK (API 36).
 
 ```bash
-./gradlew assembleDebug testDebugUnitTest
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+git clone https://github.com/Darknown/slap.git
+cd slap
+./gradlew assembleDebug
 ```
+
+The compiled APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+
+## License
+
+Released under the [MIT License](LICENSE).
