@@ -32,8 +32,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import app.slap.stickers.data.StickerPackRepository
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 enum class BulkImportMode {
     SMART_CUTOUT_STROKE,
@@ -45,6 +47,11 @@ data class BulkImportProgress(
     val total: Int
 )
 
+data class UndoDeletePrompt(
+    val token: Long,
+    val message: String = "Sticker removed"
+)
+
 data class PackDetailUiState(
     val isLoading: Boolean = true,
     val pack: StickerPack? = null,
@@ -53,6 +60,8 @@ data class PackDetailUiState(
     val audioState: AudioPlaybackState = AudioPlaybackState(),
     val isExporting: Boolean = false,
     val bulkImportProgress: BulkImportProgress? = null,
+    val preferredBulkMode: BulkImportMode = BulkImportMode.SMART_CUTOUT_STROKE,
+    val undoDeletePrompt: UndoDeletePrompt? = null,
     val statusMessage: String? = null
 ) {
     val isBulkImporting: Boolean
@@ -69,18 +78,37 @@ private data class PackSyncSnapshot(
     val syncState: WhatsAppSyncState
 )
 
+private data class PackTransientState(
+    val isExporting: Boolean = false,
+    val bulkImportProgress: BulkImportProgress? = null,
+    val preferredBulkMode: BulkImportMode = BulkImportMode.SMART_CUTOUT_STROKE,
+    val undoDeletePrompt: UndoDeletePrompt? = null,
+    val statusMessage: String? = null
+)
+
 class PackDetailViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = (application as SlapApplication).packRepository
+    private val slapApp = application as SlapApplication
+    private val repository = slapApp.packRepository
+    private val userPreferences = slapApp.userPreferences
     private val audioPlayer = AudioPreviewPlayer(application, viewModelScope)
 
     private val packIdFlow = MutableStateFlow("")
     private val syncTick = MutableStateFlow(0)
-    private val isExportingFlow = MutableStateFlow(false)
-    private val bulkProgressFlow = MutableStateFlow<BulkImportProgress?>(null)
-    private val statusMessageFlow = MutableStateFlow<String?>(null)
+    private val transientState = MutableStateFlow(
+        PackTransientState(
+            preferredBulkMode = if (userPreferences.getPreferSmartCutout()) {
+                BulkImportMode.SMART_CUTOUT_STROKE
+            } else {
+                BulkImportMode.KEEP_SQUARE
+            }
+        )
+    )
 
     private var bulkImportJob: Job? = null
+    private val undoTokenCounter = AtomicLong(0L)
+    private var pendingUndoToken: Long? = null
+    private var pendingUndoBackup: StickerPackRepository.DeletedStickerBackup? = null
 
     /**
      * Upstream pack + WhatsApp sync snapshot flow.
@@ -111,29 +139,43 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     val uiState: StateFlow<PackDetailUiState> = combine(
         packSnapshotFlow,
         audioPlayer.state,
-        isExportingFlow,
-        bulkProgressFlow,
-        statusMessageFlow
-    ) { snapshot, audio, exporting, bulkProgress, status ->
+        transientState
+    ) { snapshot, audio, transient ->
         PackDetailUiState(
             isLoading = snapshot.isLoading,
             pack = snapshot.pack,
             trayFile = snapshot.trayFile,
             syncState = snapshot.syncState,
             audioState = audio,
-            isExporting = exporting,
-            bulkImportProgress = bulkProgress,
-            statusMessage = status ?: audio.errorMessage
+            isExporting = transient.isExporting,
+            bulkImportProgress = transient.bulkImportProgress,
+            preferredBulkMode = transient.preferredBulkMode,
+            undoDeletePrompt = transient.undoDeletePrompt,
+            statusMessage = transient.statusMessage ?: audio.errorMessage
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = PackDetailUiState(isLoading = true)
+        initialValue = PackDetailUiState(
+            isLoading = true,
+            preferredBulkMode = transientState.value.preferredBulkMode
+        )
     )
 
     fun bindPack(packId: String) {
         packIdFlow.value = packId
+        val prefMode = if (userPreferences.getPreferSmartCutout()) {
+            BulkImportMode.SMART_CUTOUT_STROKE
+        } else {
+            BulkImportMode.KEEP_SQUARE
+        }
+        transientState.value = transientState.value.copy(preferredBulkMode = prefMode)
         syncTick.value += 1
+    }
+
+    fun setPreferredBulkMode(mode: BulkImportMode) {
+        userPreferences.setPreferSmartCutout(mode == BulkImportMode.SMART_CUTOUT_STROKE)
+        transientState.value = transientState.value.copy(preferredBulkMode = mode)
     }
 
     fun refreshSyncStatus() {
@@ -141,7 +183,7 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun clearStatusMessage() {
-        statusMessageFlow.value = null
+        transientState.value = transientState.value.copy(statusMessage = null)
         if (audioPlayer.state.value.errorMessage != null) {
             audioPlayer.stop()
         }
@@ -166,10 +208,13 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     fun updatePackInfo(packId: String, name: String, publisher: String) {
         viewModelScope.launch {
             try {
+                userPreferences.setLastPackAuthor(publisher)
                 repository.updatePackMetadata(packId, name, publisher)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to update pack info."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to update pack info."
+                )
             }
         }
     }
@@ -187,10 +232,12 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                 } finally {
                     bitmap.recycle()
                 }
-                statusMessageFlow.value = "Tray icon updated (96×96)"
+                transientState.value = transientState.value.copy(statusMessage = "Tray icon updated (96×96)")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = "Tray icon update failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                transientState.value = transientState.value.copy(
+                    statusMessage = "Tray icon update failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                )
             }
         }
     }
@@ -203,12 +250,13 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
         if (bulkImportJob?.isActive == true) return
         if (uris.isEmpty()) return
 
+        setPreferredBulkMode(mode)
         val pack = repository.getPackById(packId)
         if (pack == null || pack.isAnimated) return
 
         val remainingSlots = (WhatsAppConstraints.MAX_STICKERS_PER_PACK - pack.stickers.size).coerceAtLeast(0)
         if (remainingSlots <= 0) {
-            statusMessageFlow.value = "Pack is full (30/30)."
+            transientState.value = transientState.value.copy(statusMessage = "Pack is full (30/30).")
             return
         }
 
@@ -223,7 +271,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 for ((index, uri) in clampedUris.withIndex()) {
                     coroutineContext.ensureActive()
-                    bulkProgressFlow.value = BulkImportProgress(current = index + 1, total = clampedUris.size)
+                    transientState.value = transientState.value.copy(
+                        bulkImportProgress = BulkImportProgress(current = index + 1, total = clampedUris.size)
+                    )
 
                     val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
                     val tempWebp = File(workDir, "bulk_${System.currentTimeMillis()}_$nonce.webp")
@@ -311,7 +361,7 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
 
-                statusMessageFlow.value = when {
+                val summary = when {
                     addedCount > 0 -> {
                         val noun = if (addedCount == 1) "sticker" else "stickers"
                         val notes = buildList {
@@ -324,10 +374,13 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                     failedCount > 0 -> "Could not import selected photos."
                     else -> null
                 }
+                transientState.value = transientState.value.copy(statusMessage = summary)
             } catch (ce: CancellationException) {
                 if (addedCount > 0) {
                     val noun = if (addedCount == 1) "sticker" else "stickers"
-                    statusMessageFlow.value = "Bulk import cancelled ($addedCount $noun added)"
+                    transientState.value = transientState.value.copy(
+                        statusMessage = "Bulk import cancelled ($addedCount $noun added)"
+                    )
                 }
                 throw ce
             } finally {
@@ -336,7 +389,7 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                         repository.bumpPackVersion(packId)
                     }
                 }
-                bulkProgressFlow.value = null
+                transientState.value = transientState.value.copy(bulkImportProgress = null)
                 bulkImportJob = null
             }
         }
@@ -347,21 +400,23 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun exportPackBackup(packId: String, uri: Uri) {
-        if (isExportingFlow.value) return
+        if (transientState.value.isExporting) return
         viewModelScope.launch {
-            isExportingFlow.value = true
+            transientState.value = transientState.value.copy(isExporting = true)
             try {
                 withContext(Dispatchers.IO) {
                     val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("Could not open backup destination.")
                     stream.use { repository.exportPackBackup(packId, it) }
                 }
-                statusMessageFlow.value = "Backup exported (.zip)"
+                transientState.value = transientState.value.copy(statusMessage = "Backup exported (.zip)")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = "Export failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                transientState.value = transientState.value.copy(
+                    statusMessage = "Export failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                )
             } finally {
-                isExportingFlow.value = false
+                transientState.value = transientState.value.copy(isExporting = false)
             }
         }
     }
@@ -370,10 +425,12 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             try {
                 repository.updateTrayIconFromSticker(packId, stickerId)
-                statusMessageFlow.value = "Tray icon updated"
+                transientState.value = transientState.value.copy(statusMessage = "Tray icon updated")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to set tray icon."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to set tray icon."
+                )
             }
         }
     }
@@ -384,7 +441,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                 repository.moveSticker(packId, stickerId, delta)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to reorder sticker."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to reorder sticker."
+                )
             }
         }
     }
@@ -395,7 +454,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                 repository.duplicateSticker(packId, stickerId)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to duplicate sticker."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to duplicate sticker."
+                )
             }
         }
     }
@@ -406,10 +467,85 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                 if (audioPlayer.state.value.activeKey == stickerId) {
                     audioPlayer.stop()
                 }
-                repository.deleteSticker(packId, stickerId)
+                cleanupPendingUndoLocked()
+                val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
+                val backupDir = File(
+                    MediaEncoder.workDir(getApplication()),
+                    "undo_delete_${System.currentTimeMillis()}_$nonce"
+                )
+                val backup = repository.deleteStickerWithBackup(packId, stickerId, backupDir)
+                if (backup != null) {
+                    val token = undoTokenCounter.incrementAndGet()
+                    pendingUndoToken = token
+                    pendingUndoBackup = backup
+                    transientState.value = transientState.value.copy(
+                        undoDeletePrompt = UndoDeletePrompt(token = token, message = "Sticker removed")
+                    )
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to delete sticker."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to delete sticker."
+                )
+            }
+        }
+    }
+
+    fun undoLastDelete() {
+        val backup = pendingUndoBackup ?: return
+        pendingUndoBackup = null
+        pendingUndoToken = null
+        transientState.value = transientState.value.copy(undoDeletePrompt = null)
+
+        viewModelScope.launch {
+            try {
+                val restored = repository.restoreSticker(backup)
+                if (!restored) {
+                    transientState.value = transientState.value.copy(
+                        statusMessage = "Could not restore sticker."
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Could not restore sticker."
+                )
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    backup.cleanup()
+                }
+            }
+        }
+    }
+
+    fun dismissPendingUndoDelete(token: Long? = null) {
+        val currentToken = pendingUndoToken
+        if (token != null && currentToken != null && token != currentToken) {
+            return
+        }
+        val backup = pendingUndoBackup
+        pendingUndoBackup = null
+        pendingUndoToken = null
+        if (transientState.value.undoDeletePrompt?.token == token || token == null) {
+            transientState.value = transientState.value.copy(undoDeletePrompt = null)
+        }
+        if (backup != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                backup.cleanup()
+            }
+        }
+    }
+
+    private suspend fun cleanupPendingUndoLocked() {
+        val old = pendingUndoBackup
+        pendingUndoBackup = null
+        pendingUndoToken = null
+        if (transientState.value.undoDeletePrompt != null) {
+            transientState.value = transientState.value.copy(undoDeletePrompt = null)
+        }
+        if (old != null) {
+            withContext(Dispatchers.IO) {
+                old.cleanup()
             }
         }
     }
@@ -421,7 +557,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
                 refreshSyncStatus()
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                statusMessageFlow.value = t.localizedMessage ?: "Failed to update sync state."
+                transientState.value = transientState.value.copy(
+                    statusMessage = t.localizedMessage ?: "Failed to update sync state."
+                )
             }
         }
     }
@@ -429,6 +567,9 @@ class PackDetailViewModel(application: Application) : AndroidViewModel(applicati
     override fun onCleared() {
         super.onCleared()
         bulkImportJob?.cancel()
+        pendingUndoBackup?.cleanup()
+        pendingUndoBackup = null
+        pendingUndoToken = null
         audioPlayer.release()
     }
 }

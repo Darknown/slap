@@ -36,9 +36,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,9 +81,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.slap.stickers.R
+import app.slap.stickers.data.PackBackupManager
 import app.slap.stickers.model.PackType
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.model.WhatsAppSyncState
+import app.slap.stickers.ui.components.EditPackInfoDialog
 import app.slap.stickers.ui.components.SlapAlertDialog
 import app.slap.stickers.ui.components.SlapSheetDragHandle
 import app.slap.stickers.ui.components.SlapSnackbarHost
@@ -101,6 +106,7 @@ fun PackVaultScreen(
 ) {
     val items by viewModel.items.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+    val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
     val importProgressText by viewModel.importProgressText.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -109,6 +115,9 @@ fun PackVaultScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showCreateSheet by remember { mutableStateOf(false) }
+    var actionPack by remember { mutableStateOf<StickerPack?>(null) }
+    var editingPack by remember { mutableStateOf<StickerPack?>(null) }
+    var pendingExportPackId by remember { mutableStateOf<String?>(null) }
     var pendingDeletePack by remember { mutableStateOf<StickerPack?>(null) }
     var pendingSyncPackId by remember { mutableStateOf<String?>(null) }
 
@@ -139,12 +148,34 @@ fun PackVaultScreen(
         }
     }
 
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val targetPackId = pendingExportPackId
+        pendingExportPackId = null
+        if (uri != null && targetPackId != null) {
+            viewModel.exportPackBackup(targetPackId, uri)
+        }
+    }
+
     fun launchBackupImport() {
         try {
             backupImportLauncher.launch(arrayOf("*/*"))
         } catch (_: ActivityNotFoundException) {
             scope.launch {
                 snackbarHostState.showSnackbar("No file picker available on this device.")
+            }
+        }
+    }
+
+    fun launchBackupExport(pack: StickerPack) {
+        pendingExportPackId = pack.id
+        try {
+            backupExportLauncher.launch(PackBackupManager.suggestedBackupFileName(pack.name))
+        } catch (_: ActivityNotFoundException) {
+            pendingExportPackId = null
+            scope.launch {
+                snackbarHostState.showSnackbar("No file saver available on this device.")
             }
         }
     }
@@ -340,7 +371,7 @@ fun PackVaultScreen(
                         },
                         onLongPress = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            pendingDeletePack = item.pack
+                            actionPack = item.pack
                         }
                     )
                 }
@@ -350,12 +381,110 @@ fun PackVaultScreen(
 
     if (showCreateSheet) {
         CreatePackSheet(
+            initialAuthor = viewModel.defaultAuthor,
             onDismiss = { showCreateSheet = false },
             onCreate = { name, author, type ->
                 showCreateSheet = false
                 viewModel.createPack(name, author, type) { created ->
                     onOpenPack(created.id)
                 }
+            }
+        )
+    }
+
+    actionPack?.let { pack ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { actionPack = null },
+            sheetState = sheetState,
+            containerColor = SlapColors.Deck,
+            contentColor = SlapColors.InkPrimary,
+            dragHandle = { SlapSheetDragHandle() }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = pack.name,
+                            style = SlapTypography.titleLarge,
+                            color = SlapColors.InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "${pack.publisher} · ${pack.stickers.size}/30",
+                            style = SlapTabularStyle,
+                            color = SlapColors.InkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                VaultActionRow(
+                    label = "Edit Name & Author",
+                    icon = Icons.Rounded.Edit,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        actionPack = null
+                        editingPack = pack
+                    }
+                )
+                VaultActionRow(
+                    label = "Export .zip Backup",
+                    icon = Icons.Rounded.IosShare,
+                    enabled = pack.stickers.isNotEmpty() && !isExporting,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        actionPack = null
+                        launchBackupExport(pack)
+                    }
+                )
+                VaultActionRow(
+                    label = "Duplicate Pack",
+                    icon = Icons.Rounded.ContentCopy,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        actionPack = null
+                        viewModel.duplicatePack(pack.id)
+                    }
+                )
+                VaultActionRow(
+                    label = "Delete Pack",
+                    icon = Icons.Rounded.DeleteOutline,
+                    tint = SlapColors.SignalRed,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        actionPack = null
+                        pendingDeletePack = pack
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+
+    editingPack?.let { pack ->
+        EditPackInfoDialog(
+            initialName = pack.name,
+            initialAuthor = pack.publisher,
+            onDismiss = { editingPack = null },
+            onSave = { name, author ->
+                viewModel.updatePackInfo(pack.id, name, author)
+                editingPack = null
             }
         )
     }
@@ -394,6 +523,37 @@ fun PackVaultScreen(
                     Text("Cancel", color = SlapColors.InkMuted, style = SlapTypography.labelLarge)
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun VaultActionRow(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: androidx.compose.ui.graphics.Color = SlapColors.InkPrimary,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 12.dp, horizontal = 4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (enabled) tint else SlapColors.InkMuted.copy(alpha = 0.45f),
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = SlapTypography.bodyLarge,
+            color = if (enabled) tint else SlapColors.InkMuted.copy(alpha = 0.45f)
         )
     }
 }
@@ -642,6 +802,7 @@ private fun VaultEmptyState(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CreatePackSheet(
+    initialAuthor: String,
     onDismiss: () -> Unit,
     onCreate: (String, String, PackType) -> Unit
 ) {
@@ -649,7 +810,7 @@ private fun CreatePackSheet(
     val haptics = LocalHapticFeedback.current
     var selectedType by remember { mutableStateOf(PackType.STATIC) }
     var packName by remember { mutableStateOf("") }
-    var author by remember { mutableStateOf("SLAP Studio") }
+    var author by remember(initialAuthor) { mutableStateOf(initialAuthor) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,

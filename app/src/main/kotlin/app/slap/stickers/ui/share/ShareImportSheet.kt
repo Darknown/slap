@@ -23,7 +23,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CropSquare
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,7 +77,7 @@ fun ShareImportSheet(
 
     var showInlineCreate by remember { mutableStateOf(false) }
     var newPackName by remember { mutableStateOf("") }
-    var newPackAuthor by remember { mutableStateOf("SLAP Studio") }
+    var newPackAuthor by remember(session) { mutableStateOf(viewModel.defaultAuthor) }
 
     // Auto-open inline "+ New Pack" form when no compatible pack exists yet
     LaunchedEffect(session, state.compatiblePacks.size) {
@@ -351,7 +353,39 @@ fun ShareImportSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            // Minimal 1-row Quick Add cutout mode toggle for shared static photos
+            if (session.targetPackType == PackType.STATIC) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    ShareCutoutChip(
+                        label = "Smart Cutout + 8px",
+                        icon = Icons.Rounded.AutoFixHigh,
+                        selected = state.useSmartCutout,
+                        enabled = !state.isProcessing,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setUseSmartCutout(true)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ShareCutoutChip(
+                        label = "Keep Square",
+                        icon = Icons.Rounded.CropSquare,
+                        selected = !state.useSmartCutout,
+                        enabled = !state.isProcessing,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setUseSmartCutout(false)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
 
             val isMulti = session.items.size > 1
             val addableCount = minOf(session.items.size, state.selectedPackRemainingSlots)
@@ -431,6 +465,48 @@ fun ShareImportSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun ShareCutoutChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.14f) else SlapColors.Void)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) SlapColors.AcidLime else SlapColors.InkMuted,
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = SlapTypography.labelSmall,
+            color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

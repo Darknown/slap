@@ -18,9 +18,11 @@ import androidx.test.core.app.ApplicationProvider
 import app.slap.stickers.MainActivity
 import app.slap.stickers.SlapApplication
 import app.slap.stickers.data.StickerPackRepository
+import app.slap.stickers.media.CutoutResult
 import app.slap.stickers.media.MediaEncoder
 import app.slap.stickers.media.WebpHeaderParser
 import app.slap.stickers.media.WhatsAppConstraints
+import app.slap.stickers.model.CutoutMode
 import app.slap.stickers.model.PackType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -390,6 +392,70 @@ class ShareIntentHandlerTest {
             "MainActivity must resolve ACTION_SEND_MULTIPLE image/*",
             multiResolves.any { it.activityInfo.name == MainActivity::class.java.name }
         )
+    }
+
+    @Test
+    fun `ShareImportViewModel Quick Add respects Smart Cutout vs Keep Square toggle and persists preference`() = runBlocking {
+        app.userPreferences.clear()
+        val repo = app.packRepository
+        val pack = repo.createPack("Share Cutout Pack", "SLAP", PackType.STATIC)
+        val vm = ShareImportViewModel(app)
+        val scope = TestScope(testDispatcher)
+        val collectJob = scope.launch { vm.uiState.collect {} }
+        scope.runCurrent()
+
+        // Default is Smart Cutout enabled
+        assertTrue(vm.uiState.value.useSmartCutout)
+
+        // 1. Quick Add with Smart Cutout enabled + stubbed ML Kit cutout mask
+        var cutoutCalls = 0
+        vm.cutoutProvider = { src ->
+            cutoutCalls++
+            val mask = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+            }
+            CutoutResult.Success(mask)
+        }
+
+        val uri1 = registerContent("smart_share.png", "image/png", createPngBytes(256, 256, Color.RED))
+        vm.ingestIntent(Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri1)
+        })
+        waitUntil { vm.uiState.value.session != null && !vm.uiState.value.isIngesting }
+
+        var done1: String? = null
+        vm.quickAddToSelectedPack { done1 = it }
+        waitUntil { done1 != null }
+
+        assertEquals(1, cutoutCalls)
+        val smartSticker = repo.getPackById(pack.id)!!.stickers.last()
+        val smartDraft = smartSticker.staticDraft
+        assertNotNull(smartDraft)
+        assertEquals(CutoutMode.SMART_AI, smartDraft!!.cutoutMode)
+        assertEquals(8f, smartDraft.outlineWidthPx, 0.01f)
+        assertNotNull("Smart Cutout Quick Add should persist mask draft", smartDraft.cutoutMaskFileName)
+
+        // 2. Toggle to Keep Square -> persists preference and skips cutoutProvider
+        vm.setUseSmartCutout(false)
+        assertFalse(app.userPreferences.getPreferSmartCutout())
+        val uri2 = registerContent("square_share.png", "image/png", createPngBytes(256, 256, Color.BLUE))
+        vm.ingestIntent(Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri2)
+        })
+        waitUntil { vm.uiState.value.session != null && !vm.uiState.value.isIngesting }
+
+        var done2: String? = null
+        vm.quickAddToSelectedPack { done2 = it }
+        waitUntil { done2 != null }
+
+        assertEquals("Keep Square must not invoke cutoutProvider", 1, cutoutCalls)
+        val squareSticker = repo.getPackById(pack.id)!!.stickers.last()
+        assertEquals(CutoutMode.ORIGINAL, squareSticker.staticDraft?.cutoutMode)
+        assertEquals(0f, squareSticker.staticDraft!!.outlineWidthPx, 0.01f)
+
+        collectJob.cancel()
     }
 }
 

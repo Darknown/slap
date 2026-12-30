@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Close
@@ -600,6 +601,7 @@ private fun LongAudioScrubSliders(
                 modifier = Modifier
                     .weight(1f)
                     .height(28.dp)
+                    .systemGestureExclusion()
             )
             Text(
                 text = formatTimecode(trimStartMs),
@@ -642,6 +644,7 @@ private fun LongAudioScrubSliders(
                 modifier = Modifier
                     .weight(1f)
                     .height(28.dp)
+                    .systemGestureExclusion()
             )
             Text(
                 text = formatMs(currentSpan),
@@ -692,6 +695,7 @@ fun WaveformTrimmerCanvas(
             .height(52.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(SlapColors.Void)
+            .systemGestureExclusion()
             .pointerInput(safeDuration, safeMaxWindow, isRecording) {
                 if (isRecording) return@pointerInput
                 detectTapGestures(

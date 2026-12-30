@@ -220,7 +220,7 @@ class AudioRecorderController(
 
             if (duration < MIN_RECORDING_DURATION_MS) {
                 _lastStopTooShort.value = true
-                _lastStopError.value = "Recording too short — record for at least 0.3s."
+                _lastStopError.value = "Recording too short. Record for at least 0.3s."
                 try {
                     file?.delete()
                 } catch (_: Throwable) {

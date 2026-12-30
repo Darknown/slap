@@ -14,12 +14,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -156,4 +162,109 @@ fun SlapSheetDragHandle(modifier: Modifier = Modifier) {
                 .background(SlapColors.BorderSubtle)
         )
     }
+}
+
+/**
+ * Shared dark studio dialog for editing pack name & author (used in Pack Vault & Pack Detail).
+ */
+@Composable
+fun EditPackInfoDialog(
+    initialName: String,
+    initialAuthor: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit
+) {
+    var name by remember { mutableStateOf(initialName) }
+    var author by remember { mutableStateOf(initialAuthor) }
+    val canSave = name.isNotBlank()
+
+    SlapAlertDialog(
+        onDismissRequest = onDismiss,
+        titleContentColor = SlapColors.InkPrimary,
+        textContentColor = SlapColors.InkPrimary,
+        title = { Text("Edit Pack", style = SlapTypography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { if (it.length <= 40) name = it },
+                    label = { Text("Pack Name") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SlapColors.AcidLime,
+                        unfocusedBorderColor = SlapColors.Hairline,
+                        focusedTextColor = SlapColors.InkPrimary,
+                        unfocusedTextColor = SlapColors.InkPrimary,
+                        focusedLabelColor = SlapColors.AcidLime,
+                        unfocusedLabelColor = SlapColors.InkMuted,
+                        cursorColor = SlapColors.AcidLime
+                    )
+                )
+                OutlinedTextField(
+                    value = author,
+                    onValueChange = { if (it.length <= 40) author = it },
+                    label = { Text("Author") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SlapColors.AcidLime,
+                        unfocusedBorderColor = SlapColors.Hairline,
+                        focusedTextColor = SlapColors.InkPrimary,
+                        unfocusedTextColor = SlapColors.InkPrimary,
+                        focusedLabelColor = SlapColors.AcidLime,
+                        unfocusedLabelColor = SlapColors.InkMuted,
+                        cursorColor = SlapColors.AcidLime
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = canSave,
+                onClick = { onSave(name.trim(), author.trim()) }
+            ) {
+                Text(
+                    text = "Save",
+                    color = if (canSave) SlapColors.AcidLime else SlapColors.InkMuted,
+                    style = SlapTypography.labelLarge
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SlapColors.InkMuted, style = SlapTypography.labelLarge)
+            }
+        }
+    )
+}
+
+/**
+ * Compact dark studio confirmation dialog when leaving a Studio with unsaved edits.
+ */
+@Composable
+fun DiscardChangesDialog(
+    onKeepEditing: () -> Unit,
+    onDiscard: () -> Unit
+) {
+    SlapAlertDialog(
+        onDismissRequest = onKeepEditing,
+        titleContentColor = SlapColors.InkPrimary,
+        textContentColor = SlapColors.InkMuted,
+        title = { Text("Discard changes?", style = SlapTypography.titleLarge) },
+        text = {
+            Text(
+                text = "Your edits to this sticker have not been saved yet.",
+                style = SlapTypography.bodyMedium
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onDiscard) {
+                Text("Discard", color = SlapColors.SignalRed, style = SlapTypography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onKeepEditing) {
+                Text("Keep Editing", color = SlapColors.AcidLime, style = SlapTypography.labelLarge)
+            }
+        }
+    )
 }

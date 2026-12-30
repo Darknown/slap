@@ -114,6 +114,7 @@ data class AnimatedStudioUiState(
     val audioPlayback: AudioPlaybackState = AudioPlaybackState(),
     val isSyncedPreviewPlaying: Boolean = false,
     // Encoding progress & errors
+    val hasUnsavedChanges: Boolean = false,
     val isSaving: Boolean = false,
     val encodingStatus: String? = null,
     val statusMessage: String? = null
@@ -160,14 +161,20 @@ data class AnimatedStudioUiState(
 
 class AnimatedStudioViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = (application as SlapApplication).packRepository
+    private val app = application as SlapApplication
+    private val repository = app.packRepository
+    private val userPreferences = app.userPreferences
     private val audioPlayer = AudioPreviewPlayer(application, viewModelScope)
     private val audioRecorder = AudioRecorderController(application, viewModelScope)
 
     internal var voiceRecorderGateway: VoiceRecorderGateway = DefaultVoiceRecorderGateway(audioRecorder)
     internal var countdownTickMs: Long = DEFAULT_COUNTDOWN_TICK_MS
 
-    private val _uiState = MutableStateFlow(AnimatedStudioUiState())
+    private val _uiState = MutableStateFlow(
+        AnimatedStudioUiState(
+            canvasBackground = userPreferences.getCanvasBackgroundMode()
+        )
+    )
     val uiState: StateFlow<AnimatedStudioUiState> = _uiState.asStateFlow()
 
     private var filmstripJob: Job? = null
@@ -238,7 +245,14 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         if (sameTarget) {
             return
         }
-        _uiState.update { it.copy(packId = packId, editingStickerId = stickerId) }
+        _uiState.update {
+            it.copy(
+                packId = packId,
+                editingStickerId = stickerId,
+                canvasBackground = userPreferences.getCanvasBackgroundMode(),
+                hasUnsavedChanges = false
+            )
+        }
 
         if (stickerId != null) {
             val pack = repository.getPackById(packId)
@@ -293,7 +307,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                                 masteredOpusSizeBytes = soundSize,
                                 masteredOpusDurationMs = soundDur,
                                 isMasteringAudio = false,
-                                audioModified = false
+                                audioModified = false,
+                                hasUnsavedChanges = false
                             )
                         }
                     } catch (t: Throwable) {
@@ -306,7 +321,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             val sharedFile = File(initialMediaPath)
             if (sharedFile.exists() && sharedFile.isFile) {
                 lastLoadedInitialMediaPath = initialMediaPath
-                loadMediaFromFile(sharedFile)
+                loadMediaFromFile(sharedFile, markDirty = false)
             } else {
                 _uiState.update { it.copy(statusMessage = "Shared media file is no longer available.") }
             }
@@ -322,7 +337,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             _uiState.update { it.copy(encodingStatus = "Loading clip...", statusMessage = null) }
             try {
                 val localFile = MediaEncoder.copyUriToTempFile(getApplication(), uri, "anim_src", "mp4")
-                loadResolvedMediaFile(localFile)
+                loadResolvedMediaFile(localFile, markDirty = true)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _uiState.update {
@@ -336,7 +351,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun loadMediaFromFile(file: File) {
+    fun loadMediaFromFile(file: File, markDirty: Boolean = true) {
         cancelVoiceCountdown()
         filmstripJob?.cancel()
         frameScrubJob?.cancel()
@@ -354,7 +369,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             }
             _uiState.update { it.copy(encodingStatus = "Loading clip...", statusMessage = null) }
             try {
-                loadResolvedMediaFile(file)
+                loadResolvedMediaFile(file, markDirty = markDirty)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _uiState.update {
@@ -368,7 +383,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    private suspend fun loadResolvedMediaFile(localFile: File) {
+    private suspend fun loadResolvedMediaFile(localFile: File, markDirty: Boolean) {
         if (MediaEncoder.isAnimatedWebpFile(localFile)) {
             if (!WhatsAppConstraints.isValidAnimatedStickerSize(localFile.length())) {
                 _uiState.update {
@@ -395,6 +410,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                     scrubPreviewFrame = null,
                     soundMode = AnimatedSoundMode.MUTE,
                     audioModified = true,
+                    hasUnsavedChanges = if (markDirty) true else it.hasUnsavedChanges,
                     encodingStatus = null
                 )
             }
@@ -432,6 +448,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 scrubPreviewFrame = firstFrameBitmap,
                 soundMode = nextSoundMode,
                 audioModified = true,
+                hasUnsavedChanges = if (markDirty) true else it.hasUnsavedChanges,
                 encodingStatus = null
             )
         }
@@ -472,7 +489,9 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun cycleCanvasBackground() {
-        _uiState.update { it.copy(canvasBackground = it.canvasBackground.next()) }
+        val next = _uiState.value.canvasBackground.next()
+        userPreferences.setCanvasBackgroundMode(next)
+        _uiState.update { it.copy(canvasBackground = next) }
     }
 
     fun selectTab(tab: AnimatedStudioTab) {
@@ -484,7 +503,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
 
     fun setEmojis(emojis: List<String>) {
         val clean = emojis.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3).ifEmpty { listOf("🔥") }
-        _uiState.update { it.copy(emojis = clean) }
+        if (clean == _uiState.value.emojis) return
+        _uiState.update { it.copy(emojis = clean, hasUnsavedChanges = true) }
     }
 
     fun updateTrimRange(startMs: Long, endMs: Long) {
@@ -512,7 +532,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 trimStartMs = safeStart,
                 trimEndMs = safeEnd,
                 firstFrameMs = clampedFirstFrame,
-                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified
+                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified,
+                hasUnsavedChanges = true
             )
         }
         val scrubTargetMs = if (safeStart != state.trimStartMs) safeStart else safeEnd
@@ -537,7 +558,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 playbackSpeed = speed,
                 trimEndMs = clampedEnd,
                 firstFrameMs = clampedFirst,
-                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified
+                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified,
+                hasUnsavedChanges = true
             )
         }
         clampCustomAudioToEffectiveWindow()
@@ -560,7 +582,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 loopMode = mode,
                 trimEndMs = clampedEnd,
                 firstFrameMs = clampedFirst,
-                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified
+                audioModified = if (it.soundMode == AnimatedSoundMode.ORIGINAL) true else it.audioModified,
+                hasUnsavedChanges = true
             )
         }
         clampCustomAudioToEffectiveWindow()
@@ -597,7 +620,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         val start = state.trimStartMs.coerceAtLeast(0L)
         val end = state.trimEndMs.coerceAtLeast(start)
         val clamped = timeMs.coerceIn(start, end)
-        _uiState.update { it.copy(firstFrameMs = clamped) }
+        if (clamped == state.firstFrameMs) return
+        _uiState.update { it.copy(firstFrameMs = clamped, hasUnsavedChanges = true) }
         scheduleFrameScrub(clamped)
     }
 
@@ -621,11 +645,14 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun setFrameFitMode(mode: FrameFitMode) {
-        _uiState.update { it.copy(frameFitMode = mode) }
+        if (_uiState.value.frameFitMode == mode) return
+        _uiState.update { it.copy(frameFitMode = mode, hasUnsavedChanges = true) }
     }
 
     fun setCornerRadiusPx(radius: Int) {
-        _uiState.update { it.copy(cornerRadiusPx = radius.coerceIn(0, 128)) }
+        val clamped = radius.coerceIn(0, 128)
+        if (_uiState.value.cornerRadiusPx == clamped) return
+        _uiState.update { it.copy(cornerRadiusPx = clamped, hasUnsavedChanges = true) }
     }
 
     fun addOrUpdateTextOverlay(text: String, style: TextOverlayStyle, textColorArgb: Int, strokeColorArgb: Int) {
@@ -666,7 +693,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(
                 textOverlays = updatedPair.first,
-                selectedTextId = updatedPair.second
+                selectedTextId = updatedPair.second,
+                hasUnsavedChanges = true
             )
         }
         scheduleOverlayBitmapRender(debounceMs = 50L)
@@ -688,7 +716,38 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(
                 selectedTextId = targetId,
-                textOverlays = updated
+                textOverlays = updated,
+                hasUnsavedChanges = true
+            )
+        }
+        scheduleOverlayBitmapRender(debounceMs = 50L)
+    }
+
+    fun setSelectedTextTransform(
+        offsetXFraction: Float,
+        offsetYFraction: Float,
+        zoomChange: Float,
+        rotationDelta: Float
+    ) {
+        val current = _uiState.value
+        val targetId = current.selectedTextId ?: current.textOverlays.lastOrNull()?.id ?: return
+        val clampedX = offsetXFraction.coerceIn(-0.45f, 0.45f)
+        val clampedY = offsetYFraction.coerceIn(-0.45f, 0.45f)
+        val updated = current.textOverlays.map { item ->
+            if (item.id == targetId) {
+                item.copy(
+                    offsetXFraction = clampedX,
+                    offsetYFraction = clampedY,
+                    scale = (item.scale * zoomChange).coerceIn(0.45f, 2.8f),
+                    rotationDegrees = item.rotationDegrees + rotationDelta
+                )
+            } else item
+        }
+        _uiState.update {
+            it.copy(
+                selectedTextId = targetId,
+                textOverlays = updated,
+                hasUnsavedChanges = true
             )
         }
         scheduleOverlayBitmapRender(debounceMs = 50L)
@@ -701,7 +760,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(
                 textOverlays = remaining,
-                selectedTextId = remaining.lastOrNull()?.id
+                selectedTextId = remaining.lastOrNull()?.id,
+                hasUnsavedChanges = true
             )
         }
         scheduleOverlayBitmapRender(debounceMs = 0L)
@@ -739,7 +799,14 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             _uiState.update { it.copy(statusMessage = "This clip has no original audio track.") }
             return
         }
-        _uiState.update { it.copy(soundMode = mode, audioModified = true) }
+        val modeChanged = _uiState.value.soundMode != mode
+        _uiState.update {
+            it.copy(
+                soundMode = mode,
+                audioModified = true,
+                hasUnsavedChanges = if (modeChanged) true else it.hasUnsavedChanges
+            )
+        }
         when (mode) {
             AnimatedSoundMode.ORIGINAL -> scheduleAudioMaster(debounceMs = 0L)
             AnimatedSoundMode.RECORD, AnimatedSoundMode.IMPORT -> {
@@ -797,6 +864,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                         customAudioTrimEndMs = endMs,
                         customAudioPeaks = peaks,
                         audioModified = true,
+                        hasUnsavedChanges = true,
                         statusMessage = null
                     )
                 }
@@ -986,6 +1054,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 customAudioTrimEndMs = trimEnd,
                 customAudioPeaks = peaks,
                 audioModified = true,
+                hasUnsavedChanges = true,
                 statusMessage = null
             )
         }
@@ -1006,7 +1075,8 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
             it.copy(
                 customAudioTrimStartMs = safeStart,
                 customAudioTrimEndMs = safeEnd,
-                audioModified = true
+                audioModified = true,
+                hasUnsavedChanges = true
             )
         }
         scheduleAudioMaster(debounceMs = 120L)
@@ -1015,7 +1085,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     fun selectAudioFx(fx: AudioFxPreset) {
         val current = _uiState.value
         if (current.audioFx == fx) return
-        _uiState.update { it.copy(audioFx = fx, audioModified = true) }
+        _uiState.update { it.copy(audioFx = fx, audioModified = true, hasUnsavedChanges = true) }
         if (current.hasAttachedSound) {
             scheduleAudioMaster(debounceMs = 0L)
         }
@@ -1098,6 +1168,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun clearCustomAudio() {
+        val hadCustom = _uiState.value.customAudioFile != null || _uiState.value.masteredOpusFile != null
         cancelVoiceCountdown()
         masterAudioJob?.cancel()
         masterAudioJob = null
@@ -1117,6 +1188,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                 masteredOpusDurationMs = 0L,
                 isMasteringAudio = false,
                 audioModified = true,
+                hasUnsavedChanges = if (hadCustom) true else it.hasUnsavedChanges,
                 soundMode = fallbackMode
             )
         }
@@ -1342,7 +1414,7 @@ class AnimatedStudioViewModel(application: Application) : AndroidViewModel(appli
                     audioFx = state.audioFx
                 )
 
-                _uiState.update { it.copy(isSaving = false, encodingStatus = null) }
+                _uiState.update { it.copy(isSaving = false, encodingStatus = null, hasUnsavedChanges = false) }
                 onSaved()
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t

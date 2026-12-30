@@ -7,8 +7,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.slap.stickers.SlapApplication
 import app.slap.stickers.media.BitmapDecodeUtils
+import app.slap.stickers.media.CutoutResult
 import app.slap.stickers.media.MediaEncoder
 import app.slap.stickers.media.StickerCanvasRenderer
+import app.slap.stickers.media.SubjectCutoutEngine
 import app.slap.stickers.media.WebpHeaderParser
 import app.slap.stickers.media.WhatsAppConstraints
 import app.slap.stickers.model.CutoutMode
@@ -35,6 +37,7 @@ data class ShareImportUiState(
     val session: SharedMediaSession? = null,
     val compatiblePacks: List<StickerPack> = emptyList(),
     val selectedPackId: String? = null,
+    val useSmartCutout: Boolean = true,
     val isProcessing: Boolean = false,
     val progressText: String? = null,
     val errorMessage: String? = null
@@ -58,6 +61,7 @@ private data class ShareInternalState(
     val isIngesting: Boolean = false,
     val session: SharedMediaSession? = null,
     val selectedPackId: String? = null,
+    val useSmartCutout: Boolean = true,
     val isProcessing: Boolean = false,
     val progressText: String? = null,
     val errorMessage: String? = null
@@ -65,13 +69,21 @@ private data class ShareInternalState(
 
 class ShareImportViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = (application as SlapApplication).packRepository
-    private val internalState = MutableStateFlow(ShareInternalState())
+    private val slapApp = application as SlapApplication
+    private val repository = slapApp.packRepository
+    private val userPreferences = slapApp.userPreferences
+    private val internalState = MutableStateFlow(
+        ShareInternalState(useSmartCutout = userPreferences.getPreferSmartCutout())
+    )
 
     private var ingestJob: Job? = null
     private var quickAddJob: Job? = null
 
+    internal var cutoutProvider: suspend (Bitmap) -> CutoutResult = SubjectCutoutEngine::extractForegroundMask
     internal var staticWebpEncoder: suspend (Bitmap, File) -> Long = MediaEncoder::encodeStaticStickerWebp
+
+    val defaultAuthor: String
+        get() = userPreferences.getLastPackAuthor()
 
     val uiState: StateFlow<ShareImportUiState> = combine(
         internalState,
@@ -89,6 +101,7 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
             session = session,
             compatiblePacks = compatible,
             selectedPackId = resolvedSelectedId,
+            useSmartCutout = state.useSmartCutout,
             isProcessing = state.isProcessing,
             progressText = state.progressText,
             errorMessage = state.errorMessage
@@ -96,7 +109,7 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = ShareImportUiState()
+        initialValue = ShareImportUiState(useSmartCutout = userPreferences.getPreferSmartCutout())
     )
 
     fun ingestIntent(intent: Intent) {
@@ -106,13 +119,18 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
         quickAddJob?.cancel()
         deleteSessionFiles(internalState.value.session)
 
-        internalState.value = ShareInternalState(isIngesting = true)
+        val preferCutout = userPreferences.getPreferSmartCutout()
+        internalState.value = ShareInternalState(
+            isIngesting = true,
+            useSmartCutout = preferCutout
+        )
         ingestJob = viewModelScope.launch {
             try {
                 val session = ShareIntentParser.ingestIntentToCache(getApplication(), intent)
                 if (session == null || session.items.isEmpty()) {
                     internalState.value = ShareInternalState(
                         isIngesting = false,
+                        useSmartCutout = preferCutout,
                         errorMessage = "Could not read shared media. Try sharing a photo, GIF, or video."
                     )
                     return@launch
@@ -127,12 +145,14 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
                 internalState.value = ShareInternalState(
                     isIngesting = false,
                     session = session,
-                    selectedPackId = autoSelected
+                    selectedPackId = autoSelected,
+                    useSmartCutout = preferCutout
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 internalState.value = ShareInternalState(
                     isIngesting = false,
+                    useSmartCutout = preferCutout,
                     errorMessage = "Failed to import shared media: ${t.localizedMessage ?: t.javaClass.simpleName}"
                 )
             }
@@ -145,6 +165,13 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
         internalState.value = current.copy(selectedPackId = packId, errorMessage = null)
     }
 
+    fun setUseSmartCutout(enabled: Boolean) {
+        val current = internalState.value
+        if (current.isProcessing) return
+        userPreferences.setPreferSmartCutout(enabled)
+        internalState.value = current.copy(useSmartCutout = enabled)
+    }
+
     fun createInlinePack(name: String, publisher: String) {
         val current = internalState.value
         val session = current.session ?: return
@@ -152,6 +179,7 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
 
         viewModelScope.launch {
             try {
+                userPreferences.setLastPackAuthor(publisher)
                 val created = repository.createPack(
                     name = name,
                     publisher = publisher,
@@ -202,13 +230,17 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
 
             try {
                 if (session.targetPackType == PackType.STATIC) {
-                    quickAddStaticItems(pack.id, session.items.take(remaining))
+                    quickAddStaticItems(
+                        packId = pack.id,
+                        items = session.items.take(remaining),
+                        useSmartCutout = snapshot.useSmartCutout
+                    )
                 } else {
                     quickAddAnimatedItem(pack.id, session.items.first())
                 }
 
                 deleteSessionFiles(session)
-                internalState.value = ShareInternalState()
+                internalState.value = ShareInternalState(useSmartCutout = userPreferences.getPreferSmartCutout())
                 onCompleted(pack.id)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -229,12 +261,13 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
         ingestJob = null
         quickAddJob = null
         deleteSessionFiles(internalState.value.session)
-        internalState.value = ShareInternalState()
+        internalState.value = ShareInternalState(useSmartCutout = userPreferences.getPreferSmartCutout())
     }
 
     private suspend fun quickAddStaticItems(
         packId: String,
-        items: List<SharedMediaItem>
+        items: List<SharedMediaItem>,
+        useSmartCutout: Boolean
     ) = withContext(Dispatchers.IO) {
         val workDir = MediaEncoder.workDir(getApplication())
         var addedCount = 0
@@ -245,38 +278,63 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
                 val label = if (items.size > 1) {
                     "Adding ${idx + 1} / ${items.size}..."
                 } else {
-                    "Converting photo..."
+                    if (useSmartCutout) "Cutting out photo..." else "Converting photo..."
                 }
                 internalState.value = internalState.value.copy(progressText = label)
 
                 val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
                 val tempWebp = File(workDir, "quick_static_${System.currentTimeMillis()}_$nonce.webp")
                 val tempDraftSrc = File(workDir, "quick_src_${System.currentTimeMillis()}_$nonce.png")
+                var tempDraftMask: File? = null
                 var sourceBitmap: Bitmap? = null
+                var cutoutMask: Bitmap? = null
                 var renderedBitmap: Bitmap? = null
 
                 try {
                     sourceBitmap = BitmapDecodeUtils.decodeSampledOrientedBitmap(item.cachedFile, maxDim = 1024)
                     val src = sourceBitmap ?: continue
 
+                    var resolvedCutoutMode = CutoutMode.ORIGINAL
+                    var outlineWidthPx = 0f
+
+                    if (useSmartCutout) {
+                        outlineWidthPx = 8f
+                        when (val cutout = cutoutProvider(src)) {
+                            is CutoutResult.Success -> {
+                                resolvedCutoutMode = CutoutMode.SMART_AI
+                                cutoutMask = cutout.alphaMask
+                            }
+                            is CutoutResult.Failure -> {
+                                resolvedCutoutMode = CutoutMode.ORIGINAL
+                                cutoutMask = null
+                            }
+                        }
+                    }
+
+                    val maskForRender = cutoutMask
                     renderedBitmap = withContext(Dispatchers.Default) {
                         StickerCanvasRenderer.renderStaticSticker(
                             source = src,
-                            cutoutMask = null,
-                            outlineWidthPx = 8f,
+                            cutoutMask = if (resolvedCutoutMode == CutoutMode.SMART_AI) maskForRender else null,
+                            outlineWidthPx = outlineWidthPx,
                             outlineColorArgb = 0xFFFFFFFF.toInt(),
                             outputSize = WhatsAppConstraints.STICKER_DIMENSION_PX,
-                            useCutout = false,
-                            cutoutMode = CutoutMode.ORIGINAL
+                            useCutout = resolvedCutoutMode != CutoutMode.ORIGINAL,
+                            cutoutMode = resolvedCutoutMode
                         )
                     }
 
                     staticWebpEncoder(renderedBitmap, tempWebp)
                     MediaEncoder.saveBitmapAsPng(src, tempDraftSrc)
+                    if (maskForRender != null) {
+                        val maskFile = File(workDir, "quick_mask_${System.currentTimeMillis()}_$nonce.png")
+                        tempDraftMask = maskFile
+                        MediaEncoder.saveBitmapAsPng(maskForRender, maskFile)
+                    }
 
                     val draft = StaticEditDraft(
-                        cutoutMode = CutoutMode.ORIGINAL,
-                        outlineWidthPx = 8f,
+                        cutoutMode = resolvedCutoutMode,
+                        outlineWidthPx = outlineWidthPx,
                         outlineColorArgb = 0xFFFFFFFF.toInt()
                     )
 
@@ -288,7 +346,7 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
                         soundDurationMs = 0L,
                         staticDraft = draft,
                         draftSourcePng = tempDraftSrc,
-                        draftMaskPng = null,
+                        draftMaskPng = tempDraftMask,
                         bumpVersion = false
                     )
                     addedCount++
@@ -297,9 +355,11 @@ class ShareImportViewModel(application: Application) : AndroidViewModel(applicat
                     if (items.size == 1) throw t
                 } finally {
                     renderedBitmap?.recycle()
+                    cutoutMask?.recycle()
                     sourceBitmap?.recycle()
                     tempWebp.delete()
                     tempDraftSrc.delete()
+                    tempDraftMask?.delete()
                 }
             }
 

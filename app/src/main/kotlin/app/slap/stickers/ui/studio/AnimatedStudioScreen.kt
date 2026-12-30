@@ -7,6 +7,7 @@ import android.net.Uri
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +23,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -120,11 +121,16 @@ import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.model.FrameFitMode
 import app.slap.stickers.model.LoopMode
 import app.slap.stickers.model.PlaybackSpeed
+import app.slap.stickers.ui.components.CenterSnapState
 import app.slap.stickers.ui.components.ChatCanvasSurface
+import app.slap.stickers.ui.components.DiscardChangesDialog
 import app.slap.stickers.ui.components.EmojiPickerSheet
 import app.slap.stickers.ui.components.EmojiTagPill
 import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.SoundStripControl
+import app.slap.stickers.ui.components.TextCenterSnapGuides
+import app.slap.stickers.ui.components.TextSnapHelper
+import app.slap.stickers.ui.components.detectTextTransformGestures
 import app.slap.stickers.ui.components.formatMs
 import app.slap.stickers.ui.components.formatTimecode
 import app.slap.stickers.ui.theme.SlapColors
@@ -160,9 +166,35 @@ fun AnimatedStudioScreen(
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showEmojiSheet by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
     var pendingAutoRecord by remember { mutableStateOf(false) }
     var mediaBoxSize by remember { mutableStateOf(IntSize.Zero) }
     var previewPlayheadMs by remember { mutableStateOf<Long?>(null) }
+    var textSnapState by remember { mutableStateOf(CenterSnapState()) }
+
+    val latestState by rememberUpdatedState(state)
+    val snapThresholdPx = with(density) { TextSnapHelper.DEFAULT_SNAP_THRESHOLD_DP.dp.toPx() }
+
+    fun exitStudio() {
+        viewModel.cancelVoiceCountdown()
+        viewModel.stopVoiceRecording()
+        viewModel.stopSyncedPreview()
+        viewModel.stopAudioPreview()
+        onBack()
+    }
+
+    fun requestBack() {
+        if (state.isSaving) return
+        if (state.hasUnsavedChanges) {
+            showDiscardDialog = true
+        } else {
+            exitStudio()
+        }
+    }
+
+    BackHandler(enabled = state.hasUnsavedChanges && !state.isSaving) {
+        showDiscardDialog = true
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -273,12 +305,7 @@ fun AnimatedStudioScreen(
                     .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                IconButton(onClick = {
-                    viewModel.cancelVoiceCountdown()
-                    viewModel.stopVoiceRecording()
-                    viewModel.stopSyncedPreview()
-                    onBack()
-                }) {
+                IconButton(onClick = ::requestBack) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
@@ -465,7 +492,7 @@ fun AnimatedStudioScreen(
                                 }
                             }
 
-                            // Interactive Text Overlay layer on top of video/GIF
+                            // Interactive Text Overlay layer on top of video/GIF with center snap-guides
                             state.overlayPreviewBitmap?.let { overlayBmp ->
                                 val overlayImage = remember(overlayBmp) { overlayBmp.asImageBitmap() }
                                 Image(
@@ -475,18 +502,64 @@ fun AnimatedStudioScreen(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .pointerInput(Unit) {
-                                            detectTransformGestures { _, pan, zoom, rotation ->
-                                                val w = size.width.coerceAtLeast(1).toFloat()
-                                                val h = size.height.coerceAtLeast(1).toFloat()
-                                                viewModel.transformSelectedText(
-                                                    panXFraction = pan.x / w,
-                                                    panYFraction = pan.y / h,
-                                                    zoomChange = zoom,
-                                                    rotationDelta = rotation
-                                                )
-                                            }
+                                            var rawX = 0f
+                                            var rawY = 0f
+                                            var activeSnap = CenterSnapState()
+                                            detectTextTransformGestures(
+                                                onGestureStart = {
+                                                    val s = latestState
+                                                    val target = s.textOverlays.firstOrNull { it.id == s.selectedTextId }
+                                                        ?: s.textOverlays.lastOrNull()
+                                                    if (target != null) {
+                                                        rawX = target.offsetXFraction
+                                                        rawY = target.offsetYFraction
+                                                    }
+                                                    activeSnap = CenterSnapState()
+                                                    textSnapState = activeSnap
+                                                },
+                                                onGestureEnd = {
+                                                    activeSnap = CenterSnapState()
+                                                    textSnapState = activeSnap
+                                                },
+                                                onGesture = { pan, zoom, rotation ->
+                                                    val s = latestState
+                                                    if (s.textOverlays.isEmpty()) return@detectTextTransformGestures
+                                                    val w = size.width.coerceAtLeast(1).toFloat()
+                                                    val h = size.height.coerceAtLeast(1).toFloat()
+                                                    rawX = (rawX + pan.x / w).coerceIn(
+                                                        TextSnapHelper.MIN_OFFSET_FRACTION,
+                                                        TextSnapHelper.MAX_OFFSET_FRACTION
+                                                    )
+                                                    rawY = (rawY + pan.y / h).coerceIn(
+                                                        TextSnapHelper.MIN_OFFSET_FRACTION,
+                                                        TextSnapHelper.MAX_OFFSET_FRACTION
+                                                    )
+                                                    val threshold = TextSnapHelper.snapThresholdFraction(
+                                                        canvasSizePx = minOf(w, h),
+                                                        thresholdPx = snapThresholdPx
+                                                    )
+                                                    val snapped = TextSnapHelper.evaluateCenterSnap(
+                                                        rawXFraction = rawX,
+                                                        rawYFraction = rawY,
+                                                        thresholdFraction = threshold,
+                                                        previousState = activeSnap
+                                                    )
+                                                    activeSnap = snapped.snapState
+                                                    textSnapState = activeSnap
+                                                    if (snapped.enteredSnap) {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    viewModel.setSelectedTextTransform(
+                                                        offsetXFraction = snapped.offsetXFraction,
+                                                        offsetYFraction = snapped.offsetYFraction,
+                                                        zoomChange = zoom,
+                                                        rotationDelta = rotation
+                                                    )
+                                                }
+                                            )
                                         }
                                 )
+                                TextCenterSnapGuides(snapState = textSnapState)
                             }
                         }
 
@@ -775,6 +848,16 @@ fun AnimatedStudioScreen(
             onDismiss = { showEmojiSheet = false }
         )
     }
+
+    if (showDiscardDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardDialog = false },
+            onDiscard = {
+                showDiscardDialog = false
+                exitStudio()
+            }
+        )
+    }
 }
 
 @Composable
@@ -1018,6 +1101,7 @@ private fun AnimatedTrimPanel(
                 .clip(RoundedCornerShape(10.dp))
                 .background(SlapColors.Deck)
                 .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                .systemGestureExclusion()
         ) {
             if (state.filmstripFrames.isNotEmpty()) {
                 Row(modifier = Modifier.fillMaxSize()) {
@@ -1263,6 +1347,7 @@ private fun AnimatedTrimPanel(
                 modifier = Modifier
                     .weight(1f)
                     .height(30.dp)
+                    .systemGestureExclusion()
             )
             Text(
                 text = formatTimecode(clampedFirst),
@@ -1401,7 +1486,9 @@ private fun AnimatedFramePanel(
                     activeTrackColor = SlapColors.AcidLime,
                     inactiveTrackColor = SlapColors.Hairline
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .systemGestureExclusion()
             )
             Text(
                 text = "${cornerRadiusPx}px",

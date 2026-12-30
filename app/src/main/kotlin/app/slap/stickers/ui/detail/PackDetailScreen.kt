@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -57,10 +56,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -91,7 +90,7 @@ import app.slap.stickers.model.PackType
 import app.slap.stickers.model.StickerItem
 import app.slap.stickers.model.StickerPack
 import app.slap.stickers.model.WhatsAppSyncState
-import app.slap.stickers.ui.components.SlapAlertDialog
+import app.slap.stickers.ui.components.EditPackInfoDialog
 import app.slap.stickers.ui.components.SlapSheetDragHandle
 import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.StickerArtwork
@@ -127,14 +126,34 @@ fun PackDetailScreen(
 
     var showEditPackDialog by remember { mutableStateOf(false) }
     var actionSticker by remember { mutableStateOf<StickerItem?>(null) }
+    var previewSticker by remember { mutableStateOf<StickerItem?>(null) }
     var showBulkSheet by remember { mutableStateOf(false) }
-    var selectedBulkMode by remember { mutableStateOf(BulkImportMode.SMART_CUTOUT_STROKE) }
+    var selectedBulkMode by remember { mutableStateOf(state.preferredBulkMode) }
+
+    LaunchedEffect(state.preferredBulkMode) {
+        selectedBulkMode = state.preferredBulkMode
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
         if (!msg.isNullOrBlank()) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(state.undoDeletePrompt?.token) {
+        val prompt = state.undoDeletePrompt ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = prompt.message,
+            actionLabel = "Undo",
+            duration = SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.undoLastDelete()
+        } else {
+            viewModel.dismissPendingUndoDelete(prompt.token)
         }
     }
 
@@ -187,6 +206,7 @@ fun PackDetailScreen(
             return
         }
         selectedBulkMode = mode
+        viewModel.setPreferredBulkMode(mode)
         try {
             if (slots == 1) {
                 singleBulkPicker.launch(
@@ -693,7 +713,12 @@ fun PackDetailScreen(
                             .combinedClickable(
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.onStickerTapped(pack.id, sticker)
+                                    if (sticker.hasSound) {
+                                        viewModel.onStickerTapped(pack.id, sticker)
+                                    } else {
+                                        viewModel.stopAudio()
+                                        previewSticker = sticker
+                                    }
                                 },
                                 onLongClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -709,29 +734,6 @@ fun PackDetailScreen(
                             isPlayingSound = isPlaying,
                             modifier = Modifier.fillMaxSize()
                         )
-
-                        // Direct 1-tap Edit sticker icon anchored TopEnd
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(SlapColors.Void.copy(alpha = 0.84f))
-                                .border(1.dp, SlapColors.Hairline, CircleShape)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.stopAudio()
-                                    onEditSticker(pack.type, sticker.id)
-                                }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = "Edit sticker",
-                                tint = SlapColors.InkPrimary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
                     }
                 }
             }
@@ -862,11 +864,153 @@ fun PackDetailScreen(
         }
     }
 
+    previewSticker?.let { sticker ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val previewFile = viewModel.assetFile(pack.id, sticker.imageFileName)
+        ModalBottomSheet(
+            onDismissRequest = { previewSticker = null },
+            sheetState = sheetState,
+            containerColor = SlapColors.Deck,
+            contentColor = SlapColors.InkPrimary,
+            dragHandle = { SlapSheetDragHandle() }
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(204.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(SlapColors.Void)
+                        .border(1.dp, SlapColors.Hairline, RoundedCornerShape(16.dp))
+                        .padding(14.dp)
+                ) {
+                    StickerArtwork(
+                        file = previewFile,
+                        contentDescription = sticker.accessibilityText,
+                        hasSound = false,
+                        isPlayingSound = false,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = buildString {
+                        if (sticker.emojis.isNotEmpty()) {
+                            append(sticker.emojis.joinToString(""))
+                            append(" · ")
+                        }
+                        append(formatKb(sticker.fileSizeBytes))
+                    },
+                    style = SlapTabularStyle,
+                    color = SlapColors.InkMuted
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Button(
+                        onClick = {
+                            val targetId = sticker.id
+                            previewSticker = null
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.stopAudio()
+                            onEditSticker(pack.type, targetId)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SlapColors.AcidLime,
+                            contentColor = SlapColors.AcidLimeInk
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                    ) {
+                        Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Edit", style = SlapTypography.labelLarge)
+                    }
+
+                    Button(
+                        onClick = {
+                            val targetId = sticker.id
+                            previewSticker = null
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setStickerAsTrayIcon(pack.id, targetId)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SlapColors.Void,
+                            contentColor = SlapColors.InkPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.StarOutline,
+                            contentDescription = null,
+                            tint = SlapColors.AcidLime,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Pack Icon",
+                            style = SlapTypography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val targetId = sticker.id
+                            previewSticker = null
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.deleteSticker(pack.id, targetId)
+                        },
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(SlapColors.Void)
+                            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete sticker",
+                            tint = SlapColors.SignalRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+        }
+    }
+
     if (showBulkSheet && !pack.isAnimated) {
         BulkImportOptionsSheet(
             remainingSlots = state.remainingSlots,
             selectedMode = selectedBulkMode,
-            onSelectMode = { selectedBulkMode = it },
+            onSelectMode = { mode ->
+                selectedBulkMode = mode
+                viewModel.setPreferredBulkMode(mode)
+            },
             onDismiss = { showBulkSheet = false },
             onPickPhotos = { mode ->
                 showBulkSheet = false
@@ -938,76 +1082,6 @@ private fun SheetActionRow(
             color = if (enabled) tint else SlapColors.InkMuted
         )
     }
-}
-
-@Composable
-private fun EditPackInfoDialog(
-    initialName: String,
-    initialAuthor: String,
-    onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit
-) {
-    var name by remember { mutableStateOf(initialName) }
-    var author by remember { mutableStateOf(initialAuthor) }
-    val canSave = name.isNotBlank()
-
-    SlapAlertDialog(
-        onDismissRequest = onDismiss,
-        titleContentColor = SlapColors.InkPrimary,
-        textContentColor = SlapColors.InkPrimary,
-        title = { Text("Edit Pack", style = SlapTypography.titleLarge) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { if (it.length <= 40) name = it },
-                    label = { Text("Pack Name") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = SlapColors.AcidLime,
-                        unfocusedBorderColor = SlapColors.Hairline,
-                        focusedTextColor = SlapColors.InkPrimary,
-                        unfocusedTextColor = SlapColors.InkPrimary,
-                        focusedLabelColor = SlapColors.AcidLime,
-                        unfocusedLabelColor = SlapColors.InkMuted,
-                        cursorColor = SlapColors.AcidLime
-                    )
-                )
-                OutlinedTextField(
-                    value = author,
-                    onValueChange = { if (it.length <= 40) author = it },
-                    label = { Text("Author") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = SlapColors.AcidLime,
-                        unfocusedBorderColor = SlapColors.Hairline,
-                        focusedTextColor = SlapColors.InkPrimary,
-                        unfocusedTextColor = SlapColors.InkPrimary,
-                        focusedLabelColor = SlapColors.AcidLime,
-                        unfocusedLabelColor = SlapColors.InkMuted,
-                        cursorColor = SlapColors.AcidLime
-                    )
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = canSave,
-                onClick = { onSave(name.trim(), author.trim()) }
-            ) {
-                Text(
-                    text = "Save",
-                    color = if (canSave) SlapColors.AcidLime else SlapColors.InkMuted,
-                    style = SlapTypography.labelLarge
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = SlapColors.InkMuted, style = SlapTypography.labelLarge)
-            }
-        }
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

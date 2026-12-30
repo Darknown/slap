@@ -89,17 +89,26 @@ data class StaticStudioUiState(
     val liveRecordingPeaks: List<Float> = emptyList(),
     val audioPlayback: AudioPlaybackState = AudioPlaybackState(),
     // Saving & messaging
+    val hasUnsavedChanges: Boolean = false,
     val isSaving: Boolean = false,
     val statusMessage: String? = null
 )
 
 class StaticStudioViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = (application as SlapApplication).packRepository
+    private val app = application as SlapApplication
+    private val repository = app.packRepository
+    private val userPreferences = app.userPreferences
     private val audioPlayer = AudioPreviewPlayer(application, viewModelScope)
     private val audioRecorder = AudioRecorderController(application, viewModelScope)
 
-    private val _uiState = MutableStateFlow(StaticStudioUiState())
+    private val _uiState = MutableStateFlow(
+        StaticStudioUiState(
+            canvasBackground = userPreferences.getCanvasBackgroundMode(),
+            outlineWidthPx = userPreferences.getStaticOutlineWidthPx(),
+            outlineColorArgb = userPreferences.getStaticOutlineColorArgb()
+        )
+    )
     val uiState: StateFlow<StaticStudioUiState> = _uiState.asStateFlow()
 
     private var renderJob: Job? = null
@@ -138,7 +147,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             audioRecorder.lastStopTooShort.collect { tooShort ->
                 if (tooShort) {
                     _uiState.update {
-                        it.copy(statusMessage = "Recording too short — tap Record, speak, then tap Stop.")
+                        it.copy(statusMessage = "Recording too short. Tap Record, speak, then tap Stop.")
                     }
                     audioRecorder.clearLastStopError()
                 }
@@ -162,13 +171,20 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         if (sameTarget) {
             return
         }
-        _uiState.update { it.copy(packId = packId, editingStickerId = stickerId) }
+        _uiState.update {
+            it.copy(
+                packId = packId,
+                editingStickerId = stickerId,
+                canvasBackground = userPreferences.getCanvasBackgroundMode(),
+                hasUnsavedChanges = false
+            )
+        }
 
         if (stickerId == null && !initialMediaPath.isNullOrBlank()) {
             lastInitialMediaPath = initialMediaPath
             val file = File(initialMediaPath)
             if (file.exists() && file.isFile) {
-                loadImageFromFile(file)
+                loadImageFromFile(file, markDirty = false)
             } else {
                 _uiState.update { it.copy(statusMessage = "Shared photo could not be found.") }
             }
@@ -249,7 +265,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                                 masteredOpusSizeBytes = soundSize,
                                 masteredOpusDurationMs = soundDur,
                                 isMasteringAudio = false,
-                                audioModified = false
+                                audioModified = false,
+                                hasUnsavedChanges = false
                             )
                         }
                         schedulePreviewRender(debounceMs = 0L)
@@ -272,7 +289,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                     _uiState.update { it.copy(statusMessage = "Unable to decode selected image.") }
                     return@launch
                 }
-                applyDecodedSourceBitmap(decoded)
+                applyDecodedSourceBitmap(decoded, markDirty = true)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _uiState.update {
@@ -282,7 +299,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun loadImageFromFile(file: File) {
+    fun loadImageFromFile(file: File, markDirty: Boolean = true) {
         cutoutJob?.cancel()
         cutoutJob = null
         viewModelScope.launch(Dispatchers.IO) {
@@ -292,7 +309,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                     _uiState.update { it.copy(statusMessage = "Unable to decode shared image.") }
                     return@launch
                 }
-                applyDecodedSourceBitmap(decoded)
+                applyDecodedSourceBitmap(decoded, markDirty = markDirty)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 _uiState.update {
@@ -302,7 +319,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun applyDecodedSourceBitmap(decoded: Bitmap) {
+    private fun applyDecodedSourceBitmap(decoded: Bitmap, markDirty: Boolean) {
         _uiState.update {
             it.copy(
                 sourceBitmap = decoded,
@@ -312,7 +329,9 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 brushStrokes = emptyList(),
                 redoStrokes = emptyList(),
                 activeStroke = null,
-                outlineWidthPx = 8f,
+                outlineWidthPx = userPreferences.getStaticOutlineWidthPx(),
+                outlineColorArgb = userPreferences.getStaticOutlineColorArgb(),
+                hasUnsavedChanges = if (markDirty) true else it.hasUnsavedChanges,
                 statusMessage = null
             )
         }
@@ -320,7 +339,9 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun cycleCanvasBackground() {
-        _uiState.update { it.copy(canvasBackground = it.canvasBackground.next()) }
+        val next = _uiState.value.canvasBackground.next()
+        userPreferences.setCanvasBackgroundMode(next)
+        _uiState.update { it.copy(canvasBackground = next) }
     }
 
     fun selectTab(tab: StaticStudioTab) {
@@ -334,7 +355,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
 
     fun setEmojis(emojis: List<String>) {
         val clean = emojis.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3).ifEmpty { listOf("🔥") }
-        _uiState.update { it.copy(emojis = clean) }
+        if (clean == _uiState.value.emojis) return
+        _uiState.update { it.copy(emojis = clean, hasUnsavedChanges = true) }
     }
 
     fun selectCutoutMode(mode: CutoutMode) {
@@ -344,7 +366,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         if (mode != CutoutMode.SMART_AI) {
             cutoutJob?.cancel()
             cutoutJob = null
-            _uiState.update { it.copy(cutoutMode = mode, isRunningCutout = false) }
+            if (current.cutoutMode == mode && !current.isRunningCutout) return
+            _uiState.update { it.copy(cutoutMode = mode, isRunningCutout = false, hasUnsavedChanges = true) }
             schedulePreviewRender(debounceMs = 0L)
             return
         }
@@ -354,7 +377,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         }
 
         if (current.cutoutMask != null) {
-            _uiState.update { it.copy(cutoutMode = CutoutMode.SMART_AI) }
+            _uiState.update { it.copy(cutoutMode = CutoutMode.SMART_AI, hasUnsavedChanges = true) }
             schedulePreviewRender(debounceMs = 0L)
             return
         }
@@ -371,7 +394,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                             it.copy(
                                 cutoutMask = result.alphaMask,
                                 cutoutMode = CutoutMode.SMART_AI,
-                                isRunningCutout = false
+                                isRunningCutout = false,
+                                hasUnsavedChanges = true
                             )
                         }
                         schedulePreviewRender(debounceMs = 0L)
@@ -431,7 +455,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             it.copy(
                 brushStrokes = it.brushStrokes + current,
                 redoStrokes = emptyList(),
-                activeStroke = null
+                activeStroke = null,
+                hasUnsavedChanges = true
             )
         }
         schedulePreviewRender(debounceMs = 0L)
@@ -443,7 +468,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update {
             it.copy(
                 brushStrokes = strokes.dropLast(1),
-                redoStrokes = it.redoStrokes + strokes.last()
+                redoStrokes = it.redoStrokes + strokes.last(),
+                hasUnsavedChanges = true
             )
         }
         schedulePreviewRender(debounceMs = 0L)
@@ -455,19 +481,25 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update {
             it.copy(
                 brushStrokes = it.brushStrokes + redo.last(),
-                redoStrokes = redo.dropLast(1)
+                redoStrokes = redo.dropLast(1),
+                hasUnsavedChanges = true
             )
         }
         schedulePreviewRender(debounceMs = 0L)
     }
 
     fun setOutlineWidth(widthPx: Float) {
-        _uiState.update { it.copy(outlineWidthPx = widthPx.coerceIn(0f, 24f)) }
+        val clamped = widthPx.coerceIn(0f, 24f)
+        if (clamped == _uiState.value.outlineWidthPx) return
+        userPreferences.setStaticOutlineWidthPx(clamped)
+        _uiState.update { it.copy(outlineWidthPx = clamped, hasUnsavedChanges = true) }
         schedulePreviewRender(debounceMs = 50L)
     }
 
     fun setOutlineColor(argb: Int) {
-        _uiState.update { it.copy(outlineColorArgb = argb) }
+        if (argb == _uiState.value.outlineColorArgb) return
+        userPreferences.setStaticOutlineColorArgb(argb)
+        _uiState.update { it.copy(outlineColorArgb = argb, hasUnsavedChanges = true) }
         schedulePreviewRender(debounceMs = 0L)
     }
 
@@ -495,7 +527,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                                 strokeColorArgb = strokeColorArgb
                             )
                         } else overlay
-                    }
+                    },
+                    hasUnsavedChanges = true
                 )
             }
         } else {
@@ -510,7 +543,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     textOverlays = it.textOverlays + overlay,
-                    selectedTextId = newId
+                    selectedTextId = newId,
+                    hasUnsavedChanges = true
                 )
             }
         }
@@ -531,7 +565,36 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                             rotationDegrees = item.rotationDegrees + rotationDelta
                         )
                     } else item
-                }
+                },
+                hasUnsavedChanges = true
+            )
+        }
+        schedulePreviewRender(debounceMs = 50L)
+    }
+
+    fun setSelectedTextTransform(
+        offsetXFraction: Float,
+        offsetYFraction: Float,
+        zoomChange: Float,
+        rotationDelta: Float
+    ) {
+        val targetId = _uiState.value.selectedTextId ?: _uiState.value.textOverlays.lastOrNull()?.id ?: return
+        val clampedX = offsetXFraction.coerceIn(-0.45f, 0.45f)
+        val clampedY = offsetYFraction.coerceIn(-0.45f, 0.45f)
+        _uiState.update { state ->
+            state.copy(
+                selectedTextId = targetId,
+                textOverlays = state.textOverlays.map { item ->
+                    if (item.id == targetId) {
+                        item.copy(
+                            offsetXFraction = clampedX,
+                            offsetYFraction = clampedY,
+                            scale = (item.scale * zoomChange).coerceIn(0.45f, 2.8f),
+                            rotationDegrees = item.rotationDegrees + rotationDelta
+                        )
+                    } else item
+                },
+                hasUnsavedChanges = true
             )
         }
         schedulePreviewRender(debounceMs = 50L)
@@ -543,7 +606,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             val remaining = state.textOverlays.filterNot { it.id == targetId }
             state.copy(
                 textOverlays = remaining,
-                selectedTextId = remaining.lastOrNull()?.id
+                selectedTextId = remaining.lastOrNull()?.id,
+                hasUnsavedChanges = true
             )
         }
         schedulePreviewRender(debounceMs = 0L)
@@ -582,6 +646,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                         audioTrimEndMs = endMs,
                         audioPeaks = peaks,
                         audioModified = true,
+                        hasUnsavedChanges = true,
                         statusMessage = null
                     )
                 }
@@ -655,6 +720,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 audioTrimEndMs = safeDur,
                 audioPeaks = peaks,
                 audioModified = true,
+                hasUnsavedChanges = true,
                 statusMessage = null
             )
         }
@@ -675,7 +741,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
             it.copy(
                 audioTrimStartMs = safeStart,
                 audioTrimEndMs = safeEnd,
-                audioModified = true
+                audioModified = true,
+                hasUnsavedChanges = true
             )
         }
         scheduleAudioMaster(debounceMs = 120L)
@@ -684,7 +751,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     fun selectAudioFx(fx: AudioFxPreset) {
         val current = _uiState.value
         if (current.audioFx == fx) return
-        _uiState.update { it.copy(audioFx = fx, audioModified = true) }
+        _uiState.update { it.copy(audioFx = fx, audioModified = true, hasUnsavedChanges = true) }
         if (current.audioSourceFile != null) {
             scheduleAudioMaster(debounceMs = 0L)
         }
@@ -777,6 +844,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun clearAudio() {
+        val hadAudio = _uiState.value.audioSourceFile != null || _uiState.value.masteredOpusFile != null
         masterAudioJob?.cancel()
         masterAudioJob = null
         audioPlayer.stop()
@@ -794,7 +862,8 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                 masteredOpusSizeBytes = 0L,
                 masteredOpusDurationMs = 0L,
                 isMasteringAudio = false,
-                audioModified = true
+                audioModified = true,
+                hasUnsavedChanges = if (hadAudio) true else it.hasUnsavedChanges
             )
         }
     }
@@ -940,7 +1009,7 @@ class StaticStudioViewModel(application: Application) : AndroidViewModel(applica
                     audioFx = state.audioFx
                 )
 
-                _uiState.update { it.copy(isSaving = false) }
+                _uiState.update { it.copy(isSaving = false, hasUnsavedChanges = false) }
                 onSaved()
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t

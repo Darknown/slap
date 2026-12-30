@@ -3,6 +3,7 @@ package app.slap.stickers.ui.studio
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,8 +12,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +37,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.RoundedCorner
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,11 +101,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.slap.stickers.model.CutoutMode
 import app.slap.stickers.model.TextOverlayState
 import app.slap.stickers.model.TextOverlayStyle
+import app.slap.stickers.ui.components.CenterSnapState
 import app.slap.stickers.ui.components.ChatCanvasSurface
+import app.slap.stickers.ui.components.DiscardChangesDialog
 import app.slap.stickers.ui.components.EmojiPickerSheet
 import app.slap.stickers.ui.components.EmojiTagPill
 import app.slap.stickers.ui.components.SlapSnackbarHost
 import app.slap.stickers.ui.components.SoundStripControl
+import app.slap.stickers.ui.components.TextCenterSnapGuides
+import app.slap.stickers.ui.components.TextSnapHelper
+import app.slap.stickers.ui.components.detectTextTransformGestures
 import app.slap.stickers.ui.theme.SlapColors
 import app.slap.stickers.ui.theme.SlapTabularStyle
 import app.slap.stickers.ui.theme.SlapTypography
@@ -129,10 +140,40 @@ fun StaticStudioScreen(
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showEmojiSheet by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
     var pendingAutoRecord by remember { mutableStateOf(false) }
+    var isPeekingOriginal by remember { mutableStateOf(false) }
+    var textSnapState by remember { mutableStateOf(CenterSnapState()) }
+
+    val latestState by rememberUpdatedState(state)
+    val snapThresholdPx = with(density) { TextSnapHelper.DEFAULT_SNAP_THRESHOLD_DP.dp.toPx() }
+
+    LaunchedEffect(state.activeTab, state.sourceBitmap) {
+        isPeekingOriginal = false
+    }
+
+    fun exitStudio() {
+        viewModel.stopVoiceRecording()
+        viewModel.stopAudioPreview()
+        onBack()
+    }
+
+    fun requestBack() {
+        if (state.isSaving) return
+        if (state.hasUnsavedChanges) {
+            showDiscardDialog = true
+        } else {
+            exitStudio()
+        }
+    }
+
+    BackHandler(enabled = state.hasUnsavedChanges && !state.isSaving) {
+        showDiscardDialog = true
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -183,7 +224,7 @@ fun StaticStudioScreen(
             if (autoStart) {
                 viewModel.startVoiceRecording()
             } else {
-                viewModel.showMessage("Microphone ready — tap Record to start.")
+                viewModel.showMessage("Microphone ready. Tap Record to start.")
             }
         } else {
             viewModel.showMessage("Microphone permission denied.")
@@ -224,11 +265,7 @@ fun StaticStudioScreen(
                     .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                IconButton(onClick = {
-                    viewModel.stopVoiceRecording()
-                    viewModel.stopAudioPreview()
-                    onBack()
-                }) {
+                IconButton(onClick = ::requestBack) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
@@ -315,7 +352,12 @@ fun StaticStudioScreen(
                         .onSizeChanged { canvasPxSize = it }
                 ) {
                     val previewBitmap = state.renderedPreview
-                    if (previewBitmap == null) {
+                    val displayBitmap = if (isPeekingOriginal && state.sourceBitmap != null) {
+                        state.sourceBitmap
+                    } else {
+                        previewBitmap
+                    }
+                    if (displayBitmap == null) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -338,15 +380,16 @@ fun StaticStudioScreen(
                             }
                         }
                     } else {
-                        val isBrushActive = state.brushTool != StaticBrushTool.NONE
-                        val previewImageBitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() }
+                        val isBrushActive = state.brushTool != StaticBrushTool.NONE && !isPeekingOriginal
+                        val displayImageBitmap = remember(displayBitmap) { displayBitmap.asImageBitmap() }
                         Image(
-                            bitmap = previewImageBitmap,
-                            contentDescription = "Sticker preview",
+                            bitmap = displayImageBitmap,
+                            contentDescription = if (isPeekingOriginal) "Original photo" else "Sticker preview",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(isBrushActive) {
+                                .pointerInput(isBrushActive, isPeekingOriginal) {
+                                    if (isPeekingOriginal) return@pointerInput
                                     if (isBrushActive) {
                                         detectDragGestures(
                                             onDragStart = { offset ->
@@ -373,23 +416,90 @@ fun StaticStudioScreen(
                                             }
                                         )
                                     } else {
-                                        detectTransformGestures { _, pan, zoom, rotation ->
-                                            val w = size.width.coerceAtLeast(1).toFloat()
-                                            val h = size.height.coerceAtLeast(1).toFloat()
-                                            viewModel.transformSelectedText(
-                                                panXFraction = pan.x / w,
-                                                panYFraction = pan.y / h,
-                                                zoomChange = zoom,
-                                                rotationDelta = rotation
-                                            )
-                                        }
+                                        var rawX = 0f
+                                        var rawY = 0f
+                                        var activeSnap = CenterSnapState()
+                                        detectTextTransformGestures(
+                                            onGestureStart = {
+                                                val s = latestState
+                                                val target = s.textOverlays.firstOrNull { it.id == s.selectedTextId }
+                                                    ?: s.textOverlays.lastOrNull()
+                                                if (target != null) {
+                                                    rawX = target.offsetXFraction
+                                                    rawY = target.offsetYFraction
+                                                }
+                                                activeSnap = CenterSnapState()
+                                                textSnapState = activeSnap
+                                            },
+                                            onGestureEnd = {
+                                                activeSnap = CenterSnapState()
+                                                textSnapState = activeSnap
+                                            },
+                                            onGesture = { pan, zoom, rotation ->
+                                                val s = latestState
+                                                if (s.textOverlays.isEmpty()) return@detectTextTransformGestures
+                                                val w = size.width.coerceAtLeast(1).toFloat()
+                                                val h = size.height.coerceAtLeast(1).toFloat()
+                                                rawX = (rawX + pan.x / w).coerceIn(
+                                                    TextSnapHelper.MIN_OFFSET_FRACTION,
+                                                    TextSnapHelper.MAX_OFFSET_FRACTION
+                                                )
+                                                rawY = (rawY + pan.y / h).coerceIn(
+                                                    TextSnapHelper.MIN_OFFSET_FRACTION,
+                                                    TextSnapHelper.MAX_OFFSET_FRACTION
+                                                )
+                                                val threshold = TextSnapHelper.snapThresholdFraction(
+                                                    canvasSizePx = minOf(w, h),
+                                                    thresholdPx = snapThresholdPx
+                                                )
+                                                val snapped = TextSnapHelper.evaluateCenterSnap(
+                                                    rawXFraction = rawX,
+                                                    rawYFraction = rawY,
+                                                    thresholdFraction = threshold,
+                                                    previousState = activeSnap
+                                                )
+                                                activeSnap = snapped.snapState
+                                                textSnapState = activeSnap
+                                                if (snapped.enteredSnap) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                viewModel.setSelectedTextTransform(
+                                                    offsetXFraction = snapped.offsetXFraction,
+                                                    offsetYFraction = snapped.offsetYFraction,
+                                                    zoomChange = zoom,
+                                                    rotationDelta = rotation
+                                                )
+                                            }
+                                        )
                                     }
                                 }
                         )
 
+                        if (!isBrushActive && !isPeekingOriginal) {
+                            TextCenterSnapGuides(snapState = textSnapState)
+                        }
+
+                        if (isPeekingOriginal) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SlapColors.Void.copy(alpha = 0.84f))
+                                    .border(1.dp, SlapColors.AcidLime, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Original",
+                                    style = SlapTypography.labelSmall,
+                                    color = SlapColors.AcidLime
+                                )
+                            }
+                        }
+
                         // Zoomable Magnifying Loupe while erasing/restoring
                         val touch = loupeTouchPos
-                        if (isBrushActive && touch != null && canvasPxSize.width > 0) {
+                        if (isBrushActive && touch != null && previewBitmap != null && canvasPxSize.width > 0) {
                             MagnifyingLoupe(
                                 bitmap = previewBitmap,
                                 touchOffset = touch,
@@ -488,6 +598,8 @@ fun StaticStudioScreen(
                 when (state.activeTab) {
                     StaticStudioTab.CUTOUT -> CutoutPanel(
                         state = state,
+                        isPeekingOriginal = isPeekingOriginal,
+                        onPeekOriginalChanged = { isPeekingOriginal = it },
                         onSelectCutoutMode = { mode ->
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             viewModel.selectCutoutMode(mode)
@@ -566,6 +678,16 @@ fun StaticStudioScreen(
             onDismiss = { showEmojiSheet = false }
         )
     }
+
+    if (showDiscardDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardDialog = false },
+            onDiscard = {
+                showDiscardDialog = false
+                exitStudio()
+            }
+        )
+    }
 }
 
 @Composable
@@ -631,12 +753,15 @@ private fun MagnifyingLoupe(
 @Composable
 private fun CutoutPanel(
     state: StaticStudioUiState,
+    isPeekingOriginal: Boolean,
+    onPeekOriginalChanged: (Boolean) -> Unit,
     onSelectCutoutMode: (CutoutMode) -> Unit,
     onSelectBrush: (StaticBrushTool) -> Unit,
     onBrushSizeChange: (Float) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     val hasSource = state.sourceBitmap != null
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -698,7 +823,7 @@ private fun CutoutPanel(
             }
         }
 
-        // Row 2: Manual Erase / Restore brush + Undo / Redo
+        // Row 2: Manual Erase / Restore brush + Hold-to-Peek Original + Undo / Redo
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -722,6 +847,42 @@ private fun CutoutPanel(
                 onClick = { onSelectBrush(StaticBrushTool.RESTORE) },
                 modifier = Modifier.weight(1f)
             )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isPeekingOriginal && hasSource) SlapColors.AcidLime.copy(alpha = 0.16f) else SlapColors.Deck)
+                    .border(
+                        width = if (isPeekingOriginal && hasSource) 1.5.dp else 1.dp,
+                        color = if (isPeekingOriginal && hasSource) SlapColors.AcidLime else SlapColors.Hairline,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .pointerInput(hasSource) {
+                        if (!hasSource) return@pointerInput
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPeekOriginalChanged(true)
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                onPeekOriginalChanged(false)
+                            }
+                        }
+                    }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Visibility,
+                    contentDescription = "Hold to peek original",
+                    tint = when {
+                        !hasSource -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                        isPeekingOriginal -> SlapColors.AcidLime
+                        else -> SlapColors.InkPrimary
+                    },
+                    modifier = Modifier.size(18.dp)
+                )
+            }
             IconButton(
                 onClick = onUndo,
                 enabled = state.brushStrokes.isNotEmpty(),
@@ -776,7 +937,9 @@ private fun CutoutPanel(
                         activeTrackColor = SlapColors.AcidLime,
                         inactiveTrackColor = SlapColors.Hairline
                     ),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .systemGestureExclusion()
                 )
                 Text(
                     text = "${(state.brushRadiusNormalized * 512).roundToInt()}px",
@@ -896,7 +1059,9 @@ private fun OutlinePanel(
                     activeTrackColor = SlapColors.AcidLime,
                     inactiveTrackColor = SlapColors.Hairline
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .systemGestureExclusion()
             )
             Text(
                 text = "${widthPx.roundToInt()}px",
