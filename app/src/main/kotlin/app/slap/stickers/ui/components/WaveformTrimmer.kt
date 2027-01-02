@@ -33,9 +33,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -50,14 +47,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.slap.stickers.media.WhatsAppConstraints
 import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.ui.theme.SlapColors
+import app.slap.stickers.ui.theme.SlapEyebrowStyle
+import app.slap.stickers.ui.theme.SlapRadii
 import app.slap.stickers.ui.theme.SlapTabularStyle
 import app.slap.stickers.ui.theme.SlapTypography
 import java.util.Locale
@@ -127,9 +128,9 @@ fun SoundStripControl(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(SlapRadii.Tile)
             .background(SlapColors.Deck)
-            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(12.dp))
+            .border(1.dp, SlapColors.Hairline, SlapRadii.Tile)
             .padding(12.dp)
     ) {
         // Header: Countdown OR Recording Live Status OR Attached Audio Bar OR Empty prompt
@@ -202,12 +203,12 @@ fun SoundStripControl(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(42.dp)
                             .clip(CircleShape)
-                            .background(if (isPlaying) SlapColors.AcidLime else SlapColors.Void)
+                            .background(if (isPlaying) SlapColors.AcidLime else SlapColors.SurfaceControl)
                             .border(
                                 width = 1.dp,
-                                color = if (isPlaying) SlapColors.AcidLime else SlapColors.Hairline,
+                                color = if (isPlaying) SlapColors.AcidLime else SlapColors.BorderSubtle,
                                 shape = CircleShape
                             )
                             .clickable {
@@ -219,7 +220,7 @@ fun SoundStripControl(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (isPlaying) "Pause preview" else "Play preview",
                             tint = if (isPlaying) SlapColors.AcidLimeInk else SlapColors.AcidLime,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
 
@@ -239,7 +240,7 @@ fun SoundStripControl(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "${formatTimecode(clampedStart)} – ${formatTimecode(clampedEnd)} · ${formatMs(spanMs)}",
+                                text = "${formatTimecode(clampedStart)} - ${formatTimecode(clampedEnd)} · ${formatMs(spanMs)}",
                                 style = SlapTabularStyle,
                                 color = SlapColors.InkMuted,
                                 maxLines = 1,
@@ -252,7 +253,7 @@ fun SoundStripControl(
                                     modifier = Modifier.size(11.dp)
                                 )
                                 Text(
-                                    text = "Mastering…",
+                                    text = "Mastering...",
                                     style = SlapTypography.labelSmall,
                                     color = SlapColors.AcidLime,
                                     maxLines = 1
@@ -269,18 +270,21 @@ fun SoundStripControl(
                     }
 
                     if (showClearButton) {
-                        IconButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onClearAudio()
-                            },
-                            modifier = Modifier.size(32.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(SlapRadii.Chip)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onClearAudio()
+                                }
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Remove sound",
                                 tint = SlapColors.InkMuted,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -367,12 +371,17 @@ fun SoundStripControl(
             }
         }
 
-        // 1-Tap Audio FX Presets (Normal, Chipmunk, Deep, Bass Boost)
+        // 1-Tap Audio FX Presets in a unified recessed strip (Normal, Chipmunk, Deep, Bass Boost)
         if (hasAudio && !isRecording && !isCountingDown) {
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth()
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SlapRadii.Well)
+                    .background(SlapColors.SurfaceRecessed)
+                    .border(1.dp, SlapColors.Hairline, SlapRadii.Well)
+                    .padding(3.dp)
             ) {
                 AudioFxPreset.entries.forEach { preset ->
                     val selected = audioFx == preset
@@ -380,13 +389,13 @@ fun SoundStripControl(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .weight(1f)
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.16f) else SlapColors.Void)
+                            .height(34.dp)
+                            .clip(SlapRadii.Badge)
+                            .background(if (selected) SlapColors.SurfaceControl else Color.Transparent)
                             .border(
-                                width = if (selected) 1.5.dp else 1.dp,
-                                color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                                shape = RoundedCornerShape(8.dp)
+                                width = 1.dp,
+                                color = if (selected) SlapColors.BorderSubtle else Color.Transparent,
+                                shape = SlapRadii.Badge
                             )
                             .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -397,7 +406,7 @@ fun SoundStripControl(
                         Text(
                             text = preset.label,
                             style = SlapTypography.labelSmall,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary,
+                            color = if (selected) SlapColors.AcidLime else SlapColors.InkSecondary,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -409,7 +418,7 @@ fun SoundStripControl(
 
         // Tap-to-Record / Tap-to-Stop / Cancel Countdown + Import Audio buttons
         if (showCaptureControls) {
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -418,13 +427,13 @@ fun SoundStripControl(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(46.dp)
+                        .clip(SlapRadii.Button)
                         .background(
                             when {
                                 isRecording -> SlapColors.SignalRed
-                                isCountingDown -> SlapColors.AcidLime.copy(alpha = 0.14f)
-                                else -> SlapColors.Void
+                                isCountingDown -> SlapColors.AcidLimeMuted
+                                else -> SlapColors.SurfaceControl
                             }
                         )
                         .border(
@@ -432,9 +441,9 @@ fun SoundStripControl(
                             color = when {
                                 isRecording -> SlapColors.SignalRed
                                 isCountingDown -> SlapColors.AcidLime
-                                else -> SlapColors.Hairline
+                                else -> SlapColors.BorderSubtle
                             },
-                            shape = RoundedCornerShape(10.dp)
+                            shape = SlapRadii.Button
                         )
                         .clickable {
                             when {
@@ -523,10 +532,10 @@ fun SoundStripControl(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SlapColors.Void)
-                        .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
+                        .height(46.dp)
+                        .clip(SlapRadii.Button)
+                        .background(SlapColors.SurfaceControl)
+                        .border(1.dp, SlapColors.BorderSubtle, SlapRadii.Button)
                         .clickable(enabled = !isRecording && !isCountingDown) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onImportAudio()
@@ -538,14 +547,14 @@ fun SoundStripControl(
                         Icon(
                             imageVector = Icons.Rounded.AudioFile,
                             contentDescription = "Import audio",
-                            tint = if (importDisabled) SlapColors.InkMuted else SlapColors.InkPrimary,
+                            tint = if (importDisabled) SlapColors.InkDisabled else SlapColors.InkPrimary,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Import Audio",
                             style = SlapTypography.labelLarge,
-                            color = if (importDisabled) SlapColors.InkMuted else SlapColors.InkPrimary,
+                            color = if (importDisabled) SlapColors.InkDisabled else SlapColors.InkPrimary,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -575,12 +584,12 @@ private fun LongAudioScrubSliders(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Start",
-                style = SlapTypography.labelSmall,
+                text = "START",
+                style = SlapEyebrowStyle,
                 color = SlapColors.InkMuted,
                 modifier = Modifier.width(44.dp)
             )
-            Slider(
+            SlapSlider(
                 value = trimStartMs.coerceIn(0L, maxStart).toFloat(),
                 onValueChange = { newStartFloat ->
                     val newStart = newStartFloat.toLong().coerceIn(0L, maxStart)
@@ -593,21 +602,17 @@ private fun LongAudioScrubSliders(
                     onTrimChanged(s, e)
                 },
                 valueRange = 0f..maxStart.toFloat(),
-                colors = SliderDefaults.colors(
-                    thumbColor = SlapColors.AcidLime,
-                    activeTrackColor = SlapColors.AcidLime,
-                    inactiveTrackColor = SlapColors.Hairline
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(28.dp)
-                    .systemGestureExclusion()
+                activeColor = SlapColors.AcidLime,
+                trackHeight = 4.dp,
+                touchHeight = 32.dp,
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = formatTimecode(trimStartMs),
                 style = SlapTabularStyle,
                 color = SlapColors.InkPrimary,
-                modifier = Modifier.width(48.dp)
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(44.dp)
             )
         }
 
@@ -618,12 +623,12 @@ private fun LongAudioScrubSliders(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Length",
-                style = SlapTypography.labelSmall,
+                text = "LEN",
+                style = SlapEyebrowStyle,
                 color = SlapColors.InkMuted,
                 modifier = Modifier.width(44.dp)
             )
-            Slider(
+            SlapSlider(
                 value = currentSpan.coerceIn(minSpan, sliderMaxLen).toFloat(),
                 onValueChange = { newLenFloat ->
                     val newLen = newLenFloat.toLong().coerceIn(minSpan, maxLen)
@@ -636,21 +641,17 @@ private fun LongAudioScrubSliders(
                     onTrimChanged(s, e)
                 },
                 valueRange = minSpan.toFloat()..sliderMaxLen.toFloat(),
-                colors = SliderDefaults.colors(
-                    thumbColor = SlapColors.InkPrimary,
-                    activeTrackColor = SlapColors.InkPrimary,
-                    inactiveTrackColor = SlapColors.Hairline
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(28.dp)
-                    .systemGestureExclusion()
+                activeColor = SlapColors.InkPrimary,
+                trackHeight = 4.dp,
+                touchHeight = 32.dp,
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = formatMs(currentSpan),
                 style = SlapTabularStyle,
                 color = SlapColors.InkPrimary,
-                modifier = Modifier.width(48.dp)
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(44.dp)
             )
         }
     }
@@ -692,9 +693,9 @@ fun WaveformTrimmerCanvas(
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(SlapColors.Void)
+            .height(48.dp)
+            .clip(SlapRadii.Well)
+            .background(SlapColors.SurfaceRecessed)
             .systemGestureExclusion()
             .pointerInput(safeDuration, safeMaxWindow, isRecording) {
                 if (isRecording) return@pointerInput

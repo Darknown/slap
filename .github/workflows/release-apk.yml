@@ -106,14 +106,13 @@ jobs:
             "- **SLAP.apk** (recommended): Optimized, signed release APK ready to install on Android." \
             "- **SLAP-debug.apk**: Debug build for local troubleshooting." \
             "" \
-            "### What's new in v1.2.0" \
-            "- System gesture exclusion on all trimmers and horizontal sliders so edge drags never trigger Android Back." \
-            "- Unsaved changes guard in Static and Animated Studio when navigating back with pending edits." \
-            "- 4-second Undo snackbar when removing a sticker, restoring its exact position and attached sound." \
-            "- Persisted defaults for last pack author, canvas background mode, static outline style, and Smart Cutout preference." \
-            "- Pack Vault long-press action sheet with Edit Name & Author, Export .zip Backup, Duplicate Pack, and Delete Pack." \
-            "- Share-sheet Quick Add toggle between Smart Cutout + 8px Stroke and Keep Square." \
-            "- Text overlay center snap guides with haptic feedback, Hold-to-Peek original photo in Static Studio, and cleaner Pack Detail tiles.")"
+            "### What's new in v1.3.0" \
+            "- Refined OLED dark studio theme with stepped tonal surfaces, tabular numerals, and a clear corner-radius scale." \
+            "- Upgraded Pack Vault header, restrained card sync actions, dashed empty mosaic wells, and a redesigned empty state." \
+            "- Streamlined Pack Detail header, calmer bottom action dock, and sticker thumbnail action sheet." \
+            "- Added custom precision studio sliders and recessed segmented tool rails across Static and Animated Studio." \
+            "- Fixed Cutout brush row alignment and tightened Animated Studio Sound layout so all controls fit cleanly above the fold." \
+            "- Polished Share Import sheet selection states and cutout mode toggle.")"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/SLAP.apk dist/SLAP-debug.apk --clobber

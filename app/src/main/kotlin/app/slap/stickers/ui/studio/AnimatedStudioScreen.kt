@@ -25,6 +25,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -41,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,8 +68,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -87,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -99,7 +100,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -121,19 +124,31 @@ import app.slap.stickers.model.AudioFxPreset
 import app.slap.stickers.model.FrameFitMode
 import app.slap.stickers.model.LoopMode
 import app.slap.stickers.model.PlaybackSpeed
+import app.slap.stickers.model.TextOverlayStyle
 import app.slap.stickers.ui.components.CenterSnapState
 import app.slap.stickers.ui.components.ChatCanvasSurface
 import app.slap.stickers.ui.components.DiscardChangesDialog
 import app.slap.stickers.ui.components.EmojiPickerSheet
 import app.slap.stickers.ui.components.EmojiTagPill
+import app.slap.stickers.ui.components.SlapSlider
 import app.slap.stickers.ui.components.SlapSnackbarHost
+import app.slap.stickers.ui.components.SlapStudioTabRail
 import app.slap.stickers.ui.components.SoundStripControl
 import app.slap.stickers.ui.components.TextCenterSnapGuides
 import app.slap.stickers.ui.components.TextSnapHelper
 import app.slap.stickers.ui.components.detectTextTransformGestures
 import app.slap.stickers.ui.components.formatMs
 import app.slap.stickers.ui.components.formatTimecode
+import app.slap.stickers.ui.preview.PreviewAnimatedClipFrame
+import app.slap.stickers.ui.preview.PreviewFilmstripStrip
+import app.slap.stickers.ui.preview.SLAP_PREVIEW_HEIGHT_DP
+import app.slap.stickers.ui.preview.SLAP_PREVIEW_WIDTH_DP
+import app.slap.stickers.ui.preview.SlapPreviewFixtures
+import app.slap.stickers.ui.preview.SlapPreviewPhoneFrame
 import app.slap.stickers.ui.theme.SlapColors
+import app.slap.stickers.ui.theme.SlapEyebrowStyle
+import app.slap.stickers.ui.theme.SlapRadii
+import app.slap.stickers.ui.theme.SlapTabularStrongStyle
 import app.slap.stickers.ui.theme.SlapTabularStyle
 import app.slap.stickers.ui.theme.SlapTypography
 import app.slap.stickers.ui.theme.SpaceGroteskFamily
@@ -294,7 +309,145 @@ fun AnimatedStudioScreen(
 
     val isEditing = state.editingStickerId != null
 
+    AnimatedStudioScreenContent(
+        state = state,
+        mediaBoxSize = mediaBoxSize,
+        onMediaBoxSizeChanged = { mediaBoxSize = it },
+        previewPlayheadMs = previewPlayheadMs,
+        onPreviewPlayheadMsChanged = { previewPlayheadMs = it },
+        textSnapState = textSnapState,
+        onTextSnapStateChanged = { textSnapState = it },
+        snackbarHostState = snackbarHostState,
+        onBack = ::requestBack,
+        onPickMedia = ::launchMediaPicker,
+        onSave = {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.saveAnimatedSticker(onSaved)
+        },
+        onCycleCanvasBackground = viewModel::cycleCanvasBackground,
+        onOpenEmojiSheet = { showEmojiSheet = true },
+        onSetSelectedTextTransform = viewModel::setSelectedTextTransform,
+        onToggleSyncedPreview = {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.toggleSyncedPreview()
+        },
+        onCancelCountdown = {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.cancelVoiceCountdown()
+        },
+        onSelectTab = { tab ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.selectTab(tab)
+        },
+        onTrimChanged = viewModel::updateTrimRange,
+        onFirstFrameChanged = viewModel::setFirstFrameMs,
+        onSpeedSelect = { speed ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.setPlaybackSpeed(speed)
+        },
+        onLoopModeSelect = { mode ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.setLoopMode(mode)
+        },
+        onFitModeSelect = { fit ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.setFrameFitMode(fit)
+        },
+        onCornerRadiusChange = viewModel::setCornerRadiusPx,
+        onApplyTextOverlay = viewModel::addOrUpdateTextOverlay,
+        onRemoveTextOverlay = viewModel::removeSelectedTextOverlay,
+        onSelectSoundMode = { mode ->
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.selectSoundMode(mode)
+        },
+        onSelectAudioFx = viewModel::selectAudioFx,
+        onTrimCustomAudio = viewModel::updateCustomAudioTrim,
+        onToggleAudioPreview = viewModel::toggleAudioPreview,
+        onImportAudio = ::launchAudioPicker,
+        onStartRecord = {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                viewModel.startVoiceRecording()
+            } else {
+                pendingAutoRecord = true
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        },
+        onStopRecord = viewModel::stopVoiceRecording,
+        onClearCustomAudio = viewModel::clearCustomAudio
+    )
+
+    if (showEmojiSheet) {
+        EmojiPickerSheet(
+            selectedEmojis = state.emojis,
+            onEmojisChanged = viewModel::setEmojis,
+            onDismiss = { showEmojiSheet = false }
+        )
+    }
+
+    if (showDiscardDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardDialog = false },
+            onDiscard = {
+                showDiscardDialog = false
+                exitStudio()
+            }
+        )
+    }
+}
+
+@Composable
+fun AnimatedStudioScreenContent(
+    state: AnimatedStudioUiState,
+    mediaBoxSize: IntSize,
+    onMediaBoxSizeChanged: (IntSize) -> Unit,
+    previewPlayheadMs: Long?,
+    onPreviewPlayheadMsChanged: (Long?) -> Unit,
+    textSnapState: CenterSnapState,
+    onTextSnapStateChanged: (CenterSnapState) -> Unit,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit,
+    onPickMedia: () -> Unit,
+    onSave: () -> Unit,
+    onCycleCanvasBackground: () -> Unit,
+    onOpenEmojiSheet: () -> Unit,
+    onSetSelectedTextTransform: (Float, Float, Float, Float) -> Unit,
+    onToggleSyncedPreview: () -> Unit,
+    onCancelCountdown: () -> Unit,
+    onSelectTab: (AnimatedStudioTab) -> Unit,
+    onTrimChanged: (Long, Long) -> Unit,
+    onFirstFrameChanged: (Long) -> Unit,
+    onSpeedSelect: (PlaybackSpeed) -> Unit,
+    onLoopModeSelect: (LoopMode) -> Unit,
+    onFitModeSelect: (FrameFitMode) -> Unit,
+    onCornerRadiusChange: (Int) -> Unit,
+    onApplyTextOverlay: (String, TextOverlayStyle, Int, Int) -> Unit,
+    onRemoveTextOverlay: () -> Unit,
+    onSelectSoundMode: (AnimatedSoundMode) -> Unit,
+    onSelectAudioFx: (AudioFxPreset) -> Unit,
+    onTrimCustomAudio: (Long, Long) -> Unit,
+    onToggleAudioPreview: () -> Unit,
+    onImportAudio: () -> Unit,
+    onStartRecord: () -> Unit,
+    onStopRecord: () -> Unit,
+    onClearCustomAudio: () -> Unit,
+    modifier: Modifier = Modifier,
+    previewMediaContent: (@Composable BoxScope.() -> Unit)? = null,
+    previewFilmstripContent: (@Composable () -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val latestState by rememberUpdatedState(state)
+    val snapThresholdPx = with(density) { TextSnapHelper.DEFAULT_SNAP_THRESHOLD_DP.dp.toPx() }
+    val isEditing = state.editingStickerId != null
+    val hasMedia = state.sourceFile != null || previewMediaContent != null
+
     Scaffold(
+        modifier = modifier,
         containerColor = SlapColors.Void,
         snackbarHost = { SlapSnackbarHost(snackbarHostState) },
         topBar = {
@@ -303,9 +456,12 @@ fun AnimatedStudioScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                IconButton(onClick = ::requestBack) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(48.dp)
+                ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
@@ -316,43 +472,43 @@ fun AnimatedStudioScreen(
                     text = if (isEditing) "Edit Sticker" else "Animated Studio",
                     style = SlapTypography.titleLarge,
                     color = SlapColors.InkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
 
                 IconButton(
-                    onClick = ::launchMediaPicker,
-                    enabled = !state.isSaving && !state.isCountdownActive && !state.isRecording
+                    onClick = onPickMedia,
+                    enabled = !state.isSaving && !state.isCountdownActive && !state.isRecording,
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.VideoLibrary,
                         contentDescription = "Import video or GIF",
                         tint = if (state.isSaving || state.isCountdownActive || state.isRecording) {
-                            SlapColors.InkMuted
+                            SlapColors.InkDisabled
                         } else {
                             SlapColors.InkPrimary
                         }
                     )
                 }
 
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Button(
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        viewModel.saveAnimatedSticker(onSaved)
-                    },
-                    enabled = state.sourceFile != null && !state.isSaving && !state.isCountdownActive,
+                    onClick = onSave,
+                    enabled = hasMedia && !state.isSaving && !state.isCountdownActive,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SlapColors.AcidLime,
                         contentColor = SlapColors.AcidLimeInk,
                         disabledContainerColor = SlapColors.Deck,
                         disabledContentColor = SlapColors.InkMuted
                     ),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    shape = SlapRadii.Button,
+                    contentPadding = PaddingValues(horizontal = 16.dp),
                     modifier = Modifier
                         .padding(end = 8.dp)
-                        .height(38.dp)
+                        .height(44.dp)
                 ) {
                     if (state.isSaving) {
                         CircularProgressIndicator(
@@ -362,7 +518,7 @@ fun AnimatedStudioScreen(
                         )
                     } else {
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(if (isEditing) "Update" else "Save", style = SlapTypography.labelLarge)
                     }
                 }
@@ -376,7 +532,6 @@ fun AnimatedStudioScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Square Preview Canvas with Emoji Tag Pill (TopStart) & Chat Background Toggle (TopEnd)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -385,16 +540,16 @@ fun AnimatedStudioScreen(
             ) {
                 ChatCanvasSurface(
                     mode = state.canvasBackground,
-                    onCycleMode = viewModel::cycleCanvasBackground,
+                    onCycleMode = onCycleCanvasBackground,
                     topStartContent = {
                         EmojiTagPill(
                             emojis = state.emojis,
-                            onClick = { showEmojiSheet = true }
+                            onClick = onOpenEmojiSheet
                         )
                     },
                     modifier = Modifier
+                        .widthIn(max = 284.dp)
                         .fillMaxWidth()
-                        .heightIn(max = 336.dp)
                         .aspectRatio(1f)
                 ) {
                     val srcFile = state.sourceFile
@@ -404,12 +559,12 @@ fun AnimatedStudioScreen(
                         (state.cornerRadiusPx * 0.6f).dp
                     }
 
-                    if (srcFile == null) {
+                    if (!hasMedia) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable(onClick = ::launchMediaPicker)
+                                .clickable(onClick = onPickMedia)
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Icon(
@@ -432,10 +587,12 @@ fun AnimatedStudioScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(12.dp)
-                                .onSizeChanged { mediaBoxSize = it }
+                                .onSizeChanged(onMediaBoxSizeChanged)
                                 .clip(RoundedCornerShape(clipCornerDp))
                         ) {
-                            if (state.isGifSource) {
+                            if (previewMediaContent != null) {
+                                previewMediaContent()
+                            } else if (srcFile != null && state.isGifSource) {
                                 key(state.previewRestartToken) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(context).data(srcFile).build(),
@@ -448,7 +605,7 @@ fun AnimatedStudioScreen(
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
-                            } else if (state.isSyncedPreviewPlaying || state.isCountdownActive) {
+                            } else if (srcFile != null && (state.isSyncedPreviewPlaying || state.isCountdownActive)) {
                                 val usingMasteredAudioInPreview =
                                     state.soundMode == AnimatedSoundMode.ORIGINAL &&
                                         (state.audioFx != AudioFxPreset.NORMAL || state.loopMode != LoopMode.NORMAL) &&
@@ -472,7 +629,7 @@ fun AnimatedStudioScreen(
                                     playWhenReady = state.isSyncedPreviewPlaying && !state.isCountdownActive,
                                     initialPositionMs = initialPositionMs,
                                     restartToken = state.previewRestartToken,
-                                    onPlaybackPositionMs = { posMs -> previewPlayheadMs = posMs },
+                                    onPlaybackPositionMs = { posMs -> onPreviewPlayheadMsChanged(posMs) },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
@@ -492,7 +649,6 @@ fun AnimatedStudioScreen(
                                 }
                             }
 
-                            // Interactive Text Overlay layer on top of video/GIF with center snap-guides
                             state.overlayPreviewBitmap?.let { overlayBmp ->
                                 val overlayImage = remember(overlayBmp) { overlayBmp.asImageBitmap() }
                                 Image(
@@ -515,11 +671,11 @@ fun AnimatedStudioScreen(
                                                         rawY = target.offsetYFraction
                                                     }
                                                     activeSnap = CenterSnapState()
-                                                    textSnapState = activeSnap
+                                                    onTextSnapStateChanged(activeSnap)
                                                 },
                                                 onGestureEnd = {
                                                     activeSnap = CenterSnapState()
-                                                    textSnapState = activeSnap
+                                                    onTextSnapStateChanged(activeSnap)
                                                 },
                                                 onGesture = { pan, zoom, rotation ->
                                                     val s = latestState
@@ -545,15 +701,15 @@ fun AnimatedStudioScreen(
                                                         previousState = activeSnap
                                                     )
                                                     activeSnap = snapped.snapState
-                                                    textSnapState = activeSnap
+                                                    onTextSnapStateChanged(activeSnap)
                                                     if (snapped.enteredSnap) {
                                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     }
-                                                    viewModel.setSelectedTextTransform(
-                                                        offsetXFraction = snapped.offsetXFraction,
-                                                        offsetYFraction = snapped.offsetYFraction,
-                                                        zoomChange = zoom,
-                                                        rotationDelta = rotation
+                                                    onSetSelectedTextTransform(
+                                                        snapped.offsetXFraction,
+                                                        snapped.offsetYFraction,
+                                                        zoom,
+                                                        rotation
                                                     )
                                                 }
                                             )
@@ -563,7 +719,6 @@ fun AnimatedStudioScreen(
                             }
                         }
 
-                        // Live Synced Preview Play/Stop Button anchored bottom-start (hidden during countdown/recording)
                         if (!state.isCountdownActive && !state.isRecording) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -575,10 +730,7 @@ fun AnimatedStudioScreen(
                                         if (state.isSyncedPreviewPlaying) SlapColors.AcidLime else SlapColors.Void.copy(alpha = 0.84f)
                                     )
                                     .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.toggleSyncedPreview()
-                                    }
+                                    .clickable(onClick = onToggleSyncedPreview)
                                     .padding(horizontal = 12.dp, vertical = 7.dp)
                             ) {
                                 Icon(
@@ -596,7 +748,6 @@ fun AnimatedStudioScreen(
                             }
                         }
 
-                        // Subtle badge when Reverse or Boomerang is active
                         if (!state.isExistingAnimatedWebp && state.loopMode != LoopMode.NORMAL && !state.isCountdownActive) {
                             val badgeText = when (state.loopMode) {
                                 LoopMode.REVERSE -> "Reverse on export"
@@ -621,7 +772,6 @@ fun AnimatedStudioScreen(
                         }
                     }
 
-                    // 3 -> 2 -> 1 Synced Voiceover Countdown Overlay
                     state.voiceCountdownRemaining?.let { beat ->
                         Box(
                             contentAlignment = Alignment.Center,
@@ -654,10 +804,7 @@ fun AnimatedStudioScreen(
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(SlapColors.Deck)
                                         .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            viewModel.cancelVoiceCountdown()
-                                        }
+                                        .clickable(onClick = onCancelCountdown)
                                         .padding(horizontal = 18.dp, vertical = 8.dp)
                                 ) {
                                     Text(
@@ -670,7 +817,6 @@ fun AnimatedStudioScreen(
                         }
                     }
 
-                    // Live encoding telemetry overlay
                     state.encodingStatus?.let { status ->
                         Box(
                             contentAlignment = Alignment.Center,
@@ -688,175 +834,92 @@ fun AnimatedStudioScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // 4-Tab Tool Selector Rail
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-            ) {
-                AnimatedStudioTab.entries.forEach { tab ->
-                    val selected = state.activeTab == tab
-                    val showSoundDot = tab == AnimatedStudioTab.SOUND &&
+            SlapStudioTabRail(
+                tabs = AnimatedStudioTab.entries,
+                selectedTab = state.activeTab,
+                labelOf = { it.label },
+                indicatorDotColorOf = { tab ->
+                    if (tab == AnimatedStudioTab.SOUND &&
                         (state.isRecording || state.isCountdownActive || state.hasAttachedSound)
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) SlapColors.AcidLime else SlapColors.Deck)
-                            .border(
-                                1.dp,
-                                if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                                RoundedCornerShape(10.dp)
-                            )
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.selectTab(tab)
-                            }
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Text(
-                                text = tab.label,
-                                style = SlapTypography.labelLarge,
-                                color = if (selected) SlapColors.AcidLimeInk else SlapColors.InkPrimary
-                            )
-                            if (showSoundDot) {
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                state.isRecording -> SlapColors.SignalRed
-                                                selected -> SlapColors.AcidLimeInk
-                                                else -> SlapColors.AcidLime
-                                            }
-                                        )
-                                )
-                            }
-                        }
+                        if (state.isRecording) SlapColors.SignalRed else SlapColors.AcidLime
+                    } else {
+                        null
                     }
-                }
-            }
+                },
+                onSelect = onSelectTab,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             HorizontalDivider(color = SlapColors.Hairline, thickness = 1.dp)
 
-            // Active Tool Control Panel
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 when (state.activeTab) {
                     AnimatedStudioTab.TRIM -> {
                         if (state.isExistingAnimatedWebp) {
-                            ExistingAnimatedStickerBanner(onReplaceClip = ::launchMediaPicker)
+                            ExistingAnimatedStickerBanner(onReplaceClip = onPickMedia)
                         } else {
                             AnimatedTrimPanel(
                                 state = state,
                                 playheadMs = previewPlayheadMs,
-                                onTrimChanged = viewModel::updateTrimRange,
-                                onFirstFrameChanged = viewModel::setFirstFrameMs,
-                                onSpeedSelect = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.setPlaybackSpeed(it)
-                                },
-                                onLoopModeSelect = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.setLoopMode(it)
-                                }
+                                onTrimChanged = onTrimChanged,
+                                onFirstFrameChanged = onFirstFrameChanged,
+                                onSpeedSelect = onSpeedSelect,
+                                onLoopModeSelect = onLoopModeSelect,
+                                previewFilmstripContent = previewFilmstripContent
                             )
                         }
                     }
 
                     AnimatedStudioTab.FRAME -> {
                         if (state.isExistingAnimatedWebp) {
-                            ExistingAnimatedStickerBanner(onReplaceClip = ::launchMediaPicker)
+                            ExistingAnimatedStickerBanner(onReplaceClip = onPickMedia)
                         } else {
                             AnimatedFramePanel(
                                 fitMode = state.frameFitMode,
                                 cornerRadiusPx = state.cornerRadiusPx,
-                                onFitModeSelect = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.setFrameFitMode(it)
-                                },
-                                onCornerRadiusChange = viewModel::setCornerRadiusPx
+                                onFitModeSelect = onFitModeSelect,
+                                onCornerRadiusChange = onCornerRadiusChange
                             )
                         }
                     }
 
                     AnimatedStudioTab.TEXT -> {
                         if (state.isExistingAnimatedWebp) {
-                            ExistingAnimatedStickerBanner(onReplaceClip = ::launchMediaPicker)
+                            ExistingAnimatedStickerBanner(onReplaceClip = onPickMedia)
                         } else {
                             TextOverlayPanel(
                                 currentOverlay = state.textOverlays.firstOrNull { it.id == state.selectedTextId }
                                     ?: state.textOverlays.lastOrNull(),
-                                onApply = { text, style, fg, stroke ->
-                                    viewModel.addOrUpdateTextOverlay(text, style, fg, stroke)
-                                },
-                                onRemove = viewModel::removeSelectedTextOverlay
+                                onApply = onApplyTextOverlay,
+                                onRemove = onRemoveTextOverlay
                             )
                         }
                     }
 
                     AnimatedStudioTab.SOUND -> AnimatedSoundTrackPanel(
                         state = state,
-                        onSelectMode = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            viewModel.selectSoundMode(it)
-                        },
-                        onSelectAudioFx = viewModel::selectAudioFx,
-                        onTrimCustomAudio = viewModel::updateCustomAudioTrim,
-                        onToggleAudioPreview = viewModel::toggleAudioPreview,
-                        onImportAudio = ::launchAudioPicker,
-                        onStartRecord = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                viewModel.startVoiceRecording()
-                            } else {
-                                pendingAutoRecord = true
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        },
-                        onStopRecord = viewModel::stopVoiceRecording,
-                        onCancelCountdown = viewModel::cancelVoiceCountdown,
-                        onClearCustomAudio = viewModel::clearCustomAudio
+                        onSelectMode = onSelectSoundMode,
+                        onSelectAudioFx = onSelectAudioFx,
+                        onTrimCustomAudio = onTrimCustomAudio,
+                        onToggleAudioPreview = onToggleAudioPreview,
+                        onImportAudio = onImportAudio,
+                        onStartRecord = onStartRecord,
+                        onStopRecord = onStopRecord,
+                        onCancelCountdown = onCancelCountdown,
+                        onClearCustomAudio = onClearCustomAudio
                     )
                 }
             }
         }
-    }
-
-    if (showEmojiSheet) {
-        EmojiPickerSheet(
-            selectedEmojis = state.emojis,
-            onEmojisChanged = viewModel::setEmojis,
-            onDismiss = { showEmojiSheet = false }
-        )
-    }
-
-    if (showDiscardDialog) {
-        DiscardChangesDialog(
-            onKeepEditing = { showDiscardDialog = false },
-            onDiscard = {
-                showDiscardDialog = false
-                exitStudio()
-            }
-        )
     }
 }
 
@@ -1043,7 +1106,8 @@ private fun AnimatedTrimPanel(
     onTrimChanged: (Long, Long) -> Unit,
     onFirstFrameChanged: (Long) -> Unit,
     onSpeedSelect: (PlaybackSpeed) -> Unit,
-    onLoopModeSelect: (LoopMode) -> Unit
+    onLoopModeSelect: (LoopMode) -> Unit,
+    previewFilmstripContent: (@Composable () -> Unit)? = null
 ) {
     val haptics = LocalHapticFeedback.current
     val safeDuration = state.sourceDurationMs.coerceAtLeast(100L)
@@ -1076,34 +1140,46 @@ private fun AnimatedTrimPanel(
     var draggingTarget by remember { mutableIntStateOf(0) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = "${formatTimecode(clampedStart)} – ${formatTimecode(clampedEnd)}",
-                style = SlapTabularStyle,
-                color = SlapColors.InkPrimary
-            )
-            Text(
-                text = "Out: ${formatMs(state.effectiveOutputDurationMs)} / 10.0s",
-                style = SlapTabularStyle,
-                color = SlapColors.AcidLime
-            )
-        }
-
-        // Filmstrip + Loading Shimmer / GIF Tick Grid + Dual-Handle Trimmer + Playhead + Frame 1 Marker
-        Box(
+        // Unified Filmstrip + Frame 1 Deck Card
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(62.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(SlapRadii.Tile)
                 .background(SlapColors.Deck)
-                .border(1.dp, SlapColors.Hairline, RoundedCornerShape(10.dp))
-                .systemGestureExclusion()
+                .border(1.dp, SlapColors.Hairline, SlapRadii.Tile)
+                .padding(12.dp)
         ) {
-            if (state.filmstripFrames.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "${formatTimecode(clampedStart)} - ${formatTimecode(clampedEnd)}",
+                    style = SlapTabularStrongStyle,
+                    color = SlapColors.InkPrimary
+                )
+                Text(
+                    text = "OUT ${formatMs(state.effectiveOutputDurationMs)} / 10.0s",
+                    style = SlapTabularStyle,
+                    color = SlapColors.AcidLime
+                )
+            }
+
+            // Filmstrip + Loading Shimmer / GIF Tick Grid + Dual-Handle Trimmer + Playhead + Frame 1 Marker
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(60.dp)
+                    .clip(SlapRadii.Well)
+                    .background(SlapColors.SurfaceRecessed)
+                    .border(1.dp, SlapColors.Hairline, SlapRadii.Well)
+                    .systemGestureExclusion()
+            ) {
+            if (previewFilmstripContent != null) {
+                previewFilmstripContent()
+            } else if (state.filmstripFrames.isNotEmpty()) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     state.filmstripFrames.forEach { frame ->
                         val bmp = remember(frame) { frame.asImageBitmap() }
@@ -1205,7 +1281,7 @@ private fun AnimatedTrimPanel(
                     }
             ) {
                 // Clean subtle tick grid when rendering GIF or when filmstrip thumbnails are unavailable
-                if (state.filmstripFrames.isEmpty() && !state.isLoadingFilmstrip) {
+                if (previewFilmstripContent == null && state.filmstripFrames.isEmpty() && !state.isLoadingFilmstrip) {
                     val tickCount = 16
                     val tickStroke = 1.dp.toPx()
                     for (i in 1 until tickCount) {
@@ -1314,125 +1390,142 @@ private fun AnimatedTrimPanel(
             }
         }
 
-        // First Frame Fine Scrub Slider — range ALWAYS has endInclusive > start
-        val sliderStart = clampedStart.toFloat()
-        val sliderEnd = max(sliderStart + 100f, clampedEnd.toFloat())
-        val sliderValue = clampedFirst.toFloat().coerceIn(sliderStart, sliderEnd)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Flag,
-                contentDescription = null,
-                tint = SlapColors.AcidLime,
-                modifier = Modifier.size(15.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "Frame 1",
-                style = SlapTypography.labelMedium,
-                color = SlapColors.InkMuted,
-                modifier = Modifier.width(54.dp)
-            )
-            Slider(
-                value = sliderValue,
-                onValueChange = { onFirstFrameChanged(it.toLong()) },
-                valueRange = sliderStart..sliderEnd,
-                colors = SliderDefaults.colors(
-                    thumbColor = SlapColors.InkPrimary,
-                    activeTrackColor = SlapColors.InkPrimary,
-                    inactiveTrackColor = SlapColors.Hairline
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(30.dp)
-                    .systemGestureExclusion()
-            )
-            Text(
-                text = formatTimecode(clampedFirst),
-                style = SlapTabularStyle,
-                color = SlapColors.InkPrimary,
-                modifier = Modifier.width(44.dp)
-            )
+            // First Frame Fine Scrub Slider: range ALWAYS has endInclusive > start
+            val sliderStart = clampedStart.toFloat()
+            val sliderEnd = max(sliderStart + 100f, clampedEnd.toFloat())
+            val sliderValue = clampedFirst.toFloat().coerceIn(sliderStart, sliderEnd)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Flag,
+                    contentDescription = null,
+                    tint = SlapColors.AcidLime,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "FRAME 1",
+                    style = SlapEyebrowStyle,
+                    color = SlapColors.InkMuted,
+                    modifier = Modifier.width(56.dp)
+                )
+                SlapSlider(
+                    value = sliderValue,
+                    onValueChange = { onFirstFrameChanged(it.toLong()) },
+                    valueRange = sliderStart..sliderEnd,
+                    activeColor = SlapColors.InkPrimary,
+                    trackHeight = 4.dp,
+                    touchHeight = 36.dp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = formatTimecode(clampedFirst),
+                    style = SlapTabularStrongStyle,
+                    color = SlapColors.InkPrimary,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(42.dp)
+                )
+            }
         }
 
-        // Speed Pills: 0.5x / 1x / 1.5x / 2x
+        // Speed Segmented Strip: 0.5x / 1x / 1.5x / 2x
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Speed",
-                style = SlapTypography.labelMedium,
+                text = "SPEED",
+                style = SlapEyebrowStyle,
                 color = SlapColors.InkMuted,
-                modifier = Modifier.width(46.dp)
+                modifier = Modifier.width(44.dp)
             )
-            PlaybackSpeed.entries.forEach { speed ->
-                val selected = state.playbackSpeed == speed
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.16f) else SlapColors.Deck)
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                            shape = RoundedCornerShape(8.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(SlapRadii.Well)
+                    .background(SlapColors.SurfaceRecessed)
+                    .border(1.dp, SlapColors.Hairline, SlapRadii.Well)
+                    .padding(3.dp)
+            ) {
+                PlaybackSpeed.entries.forEach { speed ->
+                    val selected = state.playbackSpeed == speed
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(SlapRadii.Badge)
+                            .background(if (selected) SlapColors.SurfaceControl else Color.Transparent)
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) SlapColors.BorderSubtle else Color.Transparent,
+                                shape = SlapRadii.Badge
+                            )
+                            .clickable { onSpeedSelect(speed) }
+                    ) {
+                        Text(
+                            text = speed.label,
+                            style = SlapTabularStyle,
+                            color = if (selected) SlapColors.AcidLime else SlapColors.InkSecondary,
+                            maxLines = 1,
+                            softWrap = false
                         )
-                        .clickable { onSpeedSelect(speed) }
-                ) {
-                    Text(
-                        text = speed.label,
-                        style = SlapTabularStyle,
-                        color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    }
                 }
             }
         }
 
-        // Loop Mode Pills: Loop / Reverse / Boomerang
+        // Loop Mode Segmented Strip: Loop / Reverse / Boomerang
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Loop",
-                style = SlapTypography.labelMedium,
+                text = "LOOP",
+                style = SlapEyebrowStyle,
                 color = SlapColors.InkMuted,
-                modifier = Modifier.width(46.dp)
+                modifier = Modifier.width(44.dp)
             )
-            LoopMode.entries.forEach { mode ->
-                val selected = state.loopMode == mode
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.16f) else SlapColors.Deck)
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                            shape = RoundedCornerShape(8.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(SlapRadii.Well)
+                    .background(SlapColors.SurfaceRecessed)
+                    .border(1.dp, SlapColors.Hairline, SlapRadii.Well)
+                    .padding(3.dp)
+            ) {
+                LoopMode.entries.forEach { mode ->
+                    val selected = state.loopMode == mode
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(SlapRadii.Badge)
+                            .background(if (selected) SlapColors.SurfaceControl else Color.Transparent)
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) SlapColors.BorderSubtle else Color.Transparent,
+                                shape = SlapRadii.Badge
+                            )
+                            .clickable { onLoopModeSelect(mode) }
+                            .padding(horizontal = 4.dp)
+                    ) {
+                        Text(
+                            text = mode.label,
+                            style = SlapTypography.labelSmall,
+                            color = if (selected) SlapColors.AcidLime else SlapColors.InkSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .clickable { onLoopModeSelect(mode) }
-                        .padding(horizontal = 4.dp)
-                ) {
-                    Text(
-                        text = mode.label,
-                        style = SlapTypography.labelSmall,
-                        color = if (selected) SlapColors.AcidLime else SlapColors.InkPrimary,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    }
                 }
             }
         }
@@ -1469,31 +1562,30 @@ private fun AnimatedFramePanel(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(SlapRadii.Tile)
+                .background(SlapColors.Deck)
+                .border(1.dp, SlapColors.Hairline, SlapRadii.Tile)
+                .padding(horizontal = 14.dp, vertical = 4.dp)
         ) {
             Text(
-                text = "Corners",
-                style = SlapTypography.labelMedium,
+                text = "CORNERS",
+                style = SlapEyebrowStyle,
                 color = SlapColors.InkMuted,
-                modifier = Modifier.width(58.dp)
+                modifier = Modifier.width(62.dp)
             )
-            Slider(
+            SlapSlider(
                 value = cornerRadiusPx.toFloat(),
                 onValueChange = { onCornerRadiusChange(it.roundToInt()) },
                 valueRange = 0f..128f,
-                colors = SliderDefaults.colors(
-                    thumbColor = SlapColors.AcidLime,
-                    activeTrackColor = SlapColors.AcidLime,
-                    inactiveTrackColor = SlapColors.Hairline
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .systemGestureExclusion()
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = "${cornerRadiusPx}px",
-                style = SlapTabularStyle,
+                style = SlapTabularStrongStyle,
                 color = SlapColors.InkPrimary,
+                textAlign = TextAlign.End,
                 modifier = Modifier.width(44.dp)
             )
         }
@@ -1512,20 +1604,20 @@ private fun FrameModeTile(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(44.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.14f) else SlapColors.Deck)
+            .height(48.dp)
+            .clip(SlapRadii.Tile)
+            .background(if (selected) SlapColors.AcidLimeMuted else SlapColors.Deck)
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
                 color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                shape = RoundedCornerShape(10.dp)
+                shape = SlapRadii.Tile
             )
             .clickable(onClick = onClick)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (selected) SlapColors.AcidLime else SlapColors.InkMuted,
+            tint = if (selected) SlapColors.AcidLime else SlapColors.InkSecondary,
             modifier = Modifier.size(17.dp)
         )
         Spacer(modifier = Modifier.width(6.dp))
@@ -1553,11 +1645,16 @@ private fun AnimatedSoundTrackPanel(
     onCancelCountdown: () -> Unit,
     onClearCustomAudio: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // 4-Mode Sound Track Selector: Original / Voice / Import / Mute
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 4-Mode Sound Track Selector in a unified recessed strip: Original / Voice / Import / Mute
         Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth()
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(SlapRadii.SegmentTrack)
+                .background(SlapColors.SurfaceRecessed)
+                .border(1.dp, SlapColors.Hairline, SlapRadii.SegmentTrack)
+                .padding(4.dp)
         ) {
             AnimatedSoundMode.entries.forEach { mode ->
                 val selected = state.soundMode == mode
@@ -1573,13 +1670,13 @@ private fun AnimatedSoundTrackPanel(
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .weight(1f)
-                        .height(50.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) SlapColors.AcidLime.copy(alpha = 0.15f) else SlapColors.Deck)
+                        .height(44.dp)
+                        .clip(SlapRadii.SegmentPill)
+                        .background(if (selected) SlapColors.SurfaceControl else Color.Transparent)
                         .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) SlapColors.AcidLime else SlapColors.Hairline,
-                            shape = RoundedCornerShape(10.dp)
+                            width = 1.dp,
+                            color = if (selected) SlapColors.BorderSubtle else Color.Transparent,
+                            shape = SlapRadii.SegmentPill
                         )
                         .clickable(enabled = enabled) { onSelectMode(mode) }
                 ) {
@@ -1587,21 +1684,23 @@ private fun AnimatedSoundTrackPanel(
                         imageVector = icon,
                         contentDescription = null,
                         tint = when {
-                            !enabled -> SlapColors.Hairline
+                            !enabled -> SlapColors.InkDisabled
                             selected -> SlapColors.AcidLime
-                            else -> SlapColors.InkMuted
+                            else -> SlapColors.InkSecondary
                         },
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = mode.label,
                         style = SlapTypography.labelSmall,
                         color = when {
-                            !enabled -> SlapColors.InkMuted.copy(alpha = 0.45f)
+                            !enabled -> SlapColors.InkDisabled
                             selected -> SlapColors.AcidLime
-                            else -> SlapColors.InkPrimary
-                        }
+                            else -> SlapColors.InkSecondary
+                        },
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -1677,4 +1776,112 @@ private fun AnimatedSoundTrackPanel(
             }
         }
     }
+}
+
+@Composable
+private fun AnimatedStudioPreviewScaffold(state: AnimatedStudioUiState) {
+    SlapPreviewPhoneFrame {
+        AnimatedStudioScreenContent(
+            state = state,
+            mediaBoxSize = IntSize(300, 300),
+            onMediaBoxSizeChanged = {},
+            previewPlayheadMs = 2_600L,
+            onPreviewPlayheadMsChanged = {},
+            textSnapState = CenterSnapState(),
+            onTextSnapStateChanged = {},
+            snackbarHostState = remember { SnackbarHostState() },
+            onBack = {},
+            onPickMedia = {},
+            onSave = {},
+            onCycleCanvasBackground = {},
+            onOpenEmojiSheet = {},
+            onSetSelectedTextTransform = { _, _, _, _ -> },
+            onToggleSyncedPreview = {},
+            onCancelCountdown = {},
+            onSelectTab = {},
+            onTrimChanged = { _, _ -> },
+            onFirstFrameChanged = {},
+            onSpeedSelect = {},
+            onLoopModeSelect = {},
+            onFitModeSelect = {},
+            onCornerRadiusChange = {},
+            onApplyTextOverlay = { _, _, _, _ -> },
+            onRemoveTextOverlay = {},
+            onSelectSoundMode = {},
+            onSelectAudioFx = {},
+            onTrimCustomAudio = { _, _ -> },
+            onToggleAudioPreview = {},
+            onImportAudio = {},
+            onStartRecord = {},
+            onStopRecord = {},
+            onClearCustomAudio = {},
+            previewMediaContent = {
+                PreviewAnimatedClipFrame(modifier = Modifier.fillMaxSize())
+            },
+            previewFilmstripContent = {
+                PreviewFilmstripStrip()
+            }
+        )
+    }
+}
+
+@Preview(
+    name = "Animated Studio - Trim",
+    widthDp = SLAP_PREVIEW_WIDTH_DP,
+    heightDp = SLAP_PREVIEW_HEIGHT_DP,
+    showBackground = true,
+    backgroundColor = 0xFF0A0A0C
+)
+@Composable
+fun AnimatedStudioTrimPreview() {
+    AnimatedStudioPreviewScaffold(
+        AnimatedStudioUiState(
+            sourceFile = File("preview_clip.mp4"),
+            sourceHasAudio = true,
+            sourceDurationMs = 9_600L,
+            trimStartMs = 1_200L,
+            trimEndMs = 6_400L,
+            firstFrameMs = 2_100L,
+            playbackSpeed = PlaybackSpeed.NORMAL,
+            loopMode = LoopMode.BOOMERANG,
+            cornerRadiusPx = 28,
+            emojis = listOf("🔥", "⚡"),
+            activeTab = AnimatedStudioTab.TRIM,
+            soundMode = AnimatedSoundMode.RECORD,
+            customAudioFile = File("voice_take.m4a")
+        )
+    )
+}
+
+@Preview(
+    name = "Animated Studio - Sound",
+    widthDp = SLAP_PREVIEW_WIDTH_DP,
+    heightDp = SLAP_PREVIEW_HEIGHT_DP,
+    showBackground = true,
+    backgroundColor = 0xFF0A0A0C
+)
+@Composable
+fun AnimatedStudioSoundPreview() {
+    AnimatedStudioPreviewScaffold(
+        AnimatedStudioUiState(
+            sourceFile = File("preview_clip.mp4"),
+            sourceHasAudio = true,
+            sourceDurationMs = 9_600L,
+            trimStartMs = 1_200L,
+            trimEndMs = 6_400L,
+            firstFrameMs = 2_100L,
+            cornerRadiusPx = 28,
+            emojis = listOf("🔊", "💀"),
+            activeTab = AnimatedStudioTab.SOUND,
+            soundMode = AnimatedSoundMode.IMPORT,
+            customAudioFile = File("laugh_sfx.mp3"),
+            customAudioLabel = "crowd_reaction_fx.mp3",
+            customAudioDurationMs = 11_400L,
+            customAudioTrimStartMs = 1_800L,
+            customAudioTrimEndMs = 6_200L,
+            customAudioPeaks = SlapPreviewFixtures.waveformPeaks,
+            audioFx = AudioFxPreset.DEEP,
+            masteredOpusSizeBytes = 21_504L
+        )
+    )
 }

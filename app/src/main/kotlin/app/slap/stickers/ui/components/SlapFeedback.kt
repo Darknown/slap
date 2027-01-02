@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.slap.stickers.ui.theme.SlapColors
+import app.slap.stickers.ui.theme.SlapRadii
 import app.slap.stickers.ui.theme.SlapTypography
 
 /**
@@ -48,7 +49,7 @@ fun SlapSnackbarHost(
         hostState = hostState,
         modifier = modifier
     ) { data ->
-        val shape = RoundedCornerShape(12.dp)
+        val shape = SlapRadii.Button
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -99,7 +100,7 @@ fun SlapAlertDialog(
         onDismissRequest = onDismissRequest,
         properties = properties
     ) {
-        val shape = RoundedCornerShape(18.dp)
+        val shape = SlapRadii.Dialog
         Column(
             modifier = Modifier
                 .fillMaxWidth()

@@ -22,7 +22,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.dp
+import app.slap.stickers.ui.preview.PreviewStickerArt
 import app.slap.stickers.ui.theme.SlapColors
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -41,15 +43,23 @@ fun StickerArtwork(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val isPreview = LocalInspectionMode.current
     Box(modifier = modifier) {
-        AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(file)
-                .build(),
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (isPreview && !file.exists()) {
+            PreviewStickerArt(
+                seed = file.name.hashCode(),
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(file)
+                    .build(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         if (hasSound) {
             val infiniteTransition = rememberInfiniteTransition(label = "sound_pulse")

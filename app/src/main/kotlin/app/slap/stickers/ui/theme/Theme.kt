@@ -3,11 +3,12 @@ package app.slap.stickers.ui.theme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 
 private val SlapDarkColorScheme = darkColorScheme(
     primary = SlapColors.AcidLime,
     onPrimary = SlapColors.AcidLimeInk,
-    primaryContainer = SlapColors.Deck,
+    primaryContainer = SlapColors.AcidLimeMuted,
     onPrimaryContainer = SlapColors.AcidLime,
     secondary = SlapColors.InkPrimary,
     onSecondary = SlapColors.Void,
@@ -17,10 +18,13 @@ private val SlapDarkColorScheme = darkColorScheme(
     onBackground = SlapColors.InkPrimary,
     surface = SlapColors.Deck,
     onSurface = SlapColors.InkPrimary,
-    surfaceVariant = SlapColors.Deck,
+    surfaceVariant = SlapColors.SurfaceControl,
     onSurfaceVariant = SlapColors.InkMuted,
+    surfaceContainerLowest = SlapColors.Void,
+    surfaceContainerLow = SlapColors.SurfaceRecessed,
     surfaceContainer = SlapColors.Deck,
-    surfaceContainerHigh = SlapColors.SurfaceElevated,
+    surfaceContainerHigh = SlapColors.SurfaceControl,
+    surfaceContainerHighest = SlapColors.SurfaceElevated,
     inverseSurface = SlapColors.SurfaceElevated,
     inverseOnSurface = SlapColors.InkPrimary,
     inversePrimary = SlapColors.AcidLime,
@@ -32,9 +36,19 @@ private val SlapDarkColorScheme = darkColorScheme(
 
 @Composable
 fun SlapTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = SlapDarkColorScheme,
-        typography = SlapTypography,
-        content = content
-    )
+    CompositionLocalProvider(
+        LocalSlapExtendedColors provides SlapDarkExtendedColors
+    ) {
+        MaterialTheme(
+            colorScheme = SlapDarkColorScheme,
+            typography = SlapTypography,
+            shapes = SlapShapes,
+            content = content
+        )
+    }
+}
+
+object SlapThemeTokens {
+    val extendedColors: SlapExtendedColors
+        @Composable get() = LocalSlapExtendedColors.current
 }

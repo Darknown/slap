@@ -29,6 +29,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import app.slap.stickers.model.CanvasBackgroundMode
 import app.slap.stickers.ui.theme.SlapColors
+import app.slap.stickers.ui.theme.SlapRadii
 import app.slap.stickers.ui.theme.SlapTypography
 
 /**
@@ -47,8 +48,8 @@ fun ChatCanvasSurface(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .border(1.dp, SlapColors.Hairline, RoundedCornerShape(16.dp))
+            .clip(SlapRadii.Canvas)
+            .border(1.dp, SlapColors.Hairline, SlapRadii.Canvas)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             when (mode) {
@@ -122,14 +123,14 @@ fun ChatCanvasSurface(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(10.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(SlapColors.Void.copy(alpha = 0.82f))
-                .border(1.dp, SlapColors.Hairline, RoundedCornerShape(8.dp))
+                .clip(SlapRadii.Badge)
+                .background(SlapColors.Void.copy(alpha = 0.86f))
+                .border(1.dp, SlapColors.BorderSubtle, SlapRadii.Badge)
                 .clickable {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onCycleMode()
                 }
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Contrast,

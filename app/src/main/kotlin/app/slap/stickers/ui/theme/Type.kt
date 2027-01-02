@@ -53,11 +53,39 @@ val InterFamily = FontFamily(
     )
 )
 
+/**
+ * Tabular numeral readout for timers, sticker counts, and KB telemetry.
+ */
 val SlapTabularStyle = TextStyle(
     fontFamily = InterFamily,
     fontWeight = FontWeight.Medium,
     fontSize = 12.sp,
     lineHeight = 16.sp,
+    letterSpacing = 0.1.sp,
+    fontFeatureSettings = "tnum"
+)
+
+/**
+ * Emphasized tabular readout for primary timecodes and active values.
+ */
+val SlapTabularStrongStyle = TextStyle(
+    fontFamily = InterFamily,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = 13.sp,
+    lineHeight = 16.sp,
+    letterSpacing = 0.1.sp,
+    fontFeatureSettings = "tnum"
+)
+
+/**
+ * Compact uppercase instrument eyebrow label for studio panels.
+ */
+val SlapEyebrowStyle = TextStyle(
+    fontFamily = InterFamily,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = 10.5.sp,
+    lineHeight = 14.sp,
+    letterSpacing = 0.9.sp,
     fontFeatureSettings = "tnum"
 )
 
@@ -73,21 +101,22 @@ val SlapTypography = Typography(
         fontFamily = SpaceGroteskFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.4).sp
+        lineHeight = 27.sp,
+        letterSpacing = (-0.45).sp
     ),
     titleLarge = TextStyle(
         fontFamily = SpaceGroteskFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 18.sp,
-        lineHeight = 24.sp,
-        letterSpacing = (-0.2).sp
+        lineHeight = 23.sp,
+        letterSpacing = (-0.25).sp
     ),
     titleMedium = TextStyle(
         fontFamily = SpaceGroteskFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
-        lineHeight = 20.sp
+        lineHeight = 20.sp,
+        letterSpacing = (-0.15).sp
     ),
     bodyLarge = TextStyle(
         fontFamily = InterFamily,
@@ -106,21 +135,22 @@ val SlapTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 13.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.2.sp
+        letterSpacing = 0.15.sp
     ),
     labelMedium = TextStyle(
         fontFamily = InterFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
+        letterSpacing = 0.1.sp,
         fontFeatureSettings = "tnum"
     ),
     labelSmall = TextStyle(
         fontFamily = InterFamily,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.3.sp,
+        letterSpacing = 0.35.sp,
         fontFeatureSettings = "tnum"
     )
 )
